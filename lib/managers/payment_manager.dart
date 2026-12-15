@@ -74,6 +74,10 @@ class _Flow {
   bool paymentRequested = false;
   bool requestedThisWindow = false;
 
+  /// The payment request was refused. It is final once a read of the consent
+  /// shows no payment.
+  BlinkPayApiException? refusal;
+
   /// Once the customer has asked to cancel, the app never asks for a payment,
   /// even if the revoke fails.
   bool cancelRequested = false;
@@ -253,6 +257,7 @@ class PaymentManager extends ChangeNotifier {
   Future<void> cancel() async {
     final flow = _flow;
     if (!canCancel || flow == null) return;
+    _inBackground = false;
     flow.cancelRequested = true;
     flow.offerCancel = false;
     _setState(PaymentState.awaitingAuthorisation, _waitingMessage(flow));
@@ -327,6 +332,13 @@ class PaymentManager extends ChangeNotifier {
         return _endFlow(
           cancelled ? PaymentState.cancelled : PaymentState.failed,
           PaymentErrorHelper.forConsentStatus(status),
+        );
+      }
+      final refusal = flow.refusal;
+      if (body != null && refusal != null) {
+        return _endFlow(
+          PaymentState.failed,
+          PaymentErrorHelper.forError(refusal),
         );
       }
       if (status == ConsentStatus.authorised ||
@@ -410,18 +422,15 @@ class PaymentManager extends ChangeNotifier {
     } on BlinkPayNetworkException catch (e) {
       Log.info('Payment create outcome unknown, will re-check: $e');
     } on BlinkPayApiException catch (e) {
-      // Only a 400 or 422 says that this request made no payment, and not even
-      // BP002 does: the consent is used up, maybe by this payment. Anything
-      // else (no ID, 409, 429, 5xx, or a 401 or 404 on a retry after a lost
-      // answer) leaves it open: the consent will show the payment, if any.
-      final refused = e.statusCode == 400 || e.statusCode == 422;
-      if (!refused || e.code == 'BP002') {
-        Log.info('Payment create not confirmed, will re-check: $e');
-        return e;
+      Log.info('Payment create not confirmed, will re-check: $e');
+      // Not even a refusal proves that there is no payment: an earlier attempt
+      // whose answer was lost may have made one. The next read of the consent
+      // decides. 409 (an earlier request made or is making the payment) and
+      // BP002 (the consent is used up, maybe by that payment) are not refusals.
+      if (!e.isTransient && e.statusCode != 409 && e.code != 'BP002') {
+        flow.refusal = e;
       }
-      Log.error('Payment create rejected', e);
-      if (flow != _flow) return e;
-      _endFlow(PaymentState.failed, PaymentErrorHelper.forError(e));
+      return e;
     }
     return null;
   }
@@ -465,7 +474,11 @@ class PaymentManager extends ChangeNotifier {
 
   String _unresolvedMessage(_Flow flow) {
     if (flow.paymentId != null) return _stillProcessingMessage;
-    if (flow.cancelRequested && flow.offerCancel) return _notCancelledMessage;
+    if (flow.cancelRequested && !flow.cancelRefused) {
+      return flow.offerCancel
+          ? _notCancelledMessage
+          : _cancelUnconfirmedMessage;
+    }
     return flow.approved ? _unconfirmedMessage : _noAnswerMessage;
   }
 
@@ -480,6 +493,10 @@ class PaymentManager extends ChangeNotifier {
   static const String _stillProcessingMessage =
       'Your bank is still processing the payment. You do not need to pay '
       'again: the merchant will confirm it once it completes.';
+
+  static const String _cancelUnconfirmedMessage =
+      "We've asked to cancel this payment, but couldn't confirm it yet. "
+      'Please check again in a moment.';
 
   static const String _notCancelledMessage =
       "We couldn't cancel this payment yet. Please try cancelling it again.";

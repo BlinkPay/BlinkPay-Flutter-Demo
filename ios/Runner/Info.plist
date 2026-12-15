@@ -45,9 +45,10 @@
     <true/>
     <key>UIApplicationSupportsIndirectInputEvents</key>
     <true/>
-    <!-- Deep linking URL Types -->
+    <!-- app_links handles the return link, not Flutter's own deep linking -->
     <key>FlutterDeepLinkingEnabled</key>
     <false/>
+    <!-- Deep linking URL Types -->
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

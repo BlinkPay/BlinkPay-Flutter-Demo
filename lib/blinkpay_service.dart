@@ -76,8 +76,8 @@ class BlinkPayNetworkException implements Exception {
 /// only retried when it carries an idempotency key, so a retry can never
 /// create a second consent or payment.
 class BlinkPayService {
-  /// Longer than the backend's own timeouts (10 s for a token plus 30 s for
-  /// the API call), so that its answer arrives before the app gives up.
+  /// Longer than the backend usually takes at most (10 s for a token plus 30 s
+  /// for the API call), so that its answer arrives before the app gives up.
   static const Duration apiTimeout = Duration(seconds: 45);
   static const int maxRetries = 2;
   static const Duration initialBackoff = Duration(milliseconds: 500);
