@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -24,6 +25,7 @@ class FakeBackend {
       'AcceptedSettlementCompleted';
   List<http.Response Function()> paymentCreates = [];
   http.Response Function() revoke = () => http.Response('', 204);
+  Future<void>? holdRevoke;
 
   final List<http.Request> requests = [];
   final List<Duration> sleeps = [];
@@ -68,7 +70,12 @@ class FakeBackend {
             'payment_id': consentPaymentId,
           });
         case 'DELETE':
-          return revoke();
+          await holdRevoke;
+          final response = revoke();
+          if (response.statusCode == 204) {
+            consentStatus = (_) => ConsentStatus.revoked;
+          }
+          return response;
       }
     }
     if (r.method == 'POST' && path.endsWith('/payments')) {
@@ -254,9 +261,23 @@ void main() {
       expect(manager.state, PaymentState.succeeded);
     });
 
-    test('a consent the backend cannot find is unresolved', () async {
+    test(
+      'an order the backend forgot before any payment can be restarted',
+      () async {
+        backend.consentRead = () =>
+            http.Response(jsonEncode({'code': 'order_not_found'}), 404);
+
+        await run(ConsentType.single);
+
+        expect(manager.state, PaymentState.failed);
+        expect(manager.message, PaymentErrorHelper.expired);
+        expect(await manager.start(ConsentType.single), isNotNull);
+      },
+    );
+
+    test('a consent the app may not read is unresolved', () async {
       backend.consentRead = () =>
-          http.Response(jsonEncode({'code': 'order_not_found'}), 404);
+          http.Response(jsonEncode({'code': 'invalid_api_key'}), 403);
 
       await run(ConsentType.single);
 
@@ -267,7 +288,10 @@ void main() {
     test('AutoPay says what the customer is agreeing to', () async {
       expect(await manager.start(ConsentType.enduring), isNotNull);
 
-      expect(manager.message, contains(r'up to $2.00 each fortnight'));
+      expect(
+        manager.message,
+        contains(r'up to $2.00 each fortnight for 28 days'),
+      );
     });
 
     test('disposing stops the checks', () async {
@@ -351,6 +375,19 @@ void main() {
       },
     );
 
+    test('the payment gets its own 2 minutes after a long wait', () async {
+      backend.consentStatus = (t) => t < const Duration(seconds: 110)
+          ? ConsentStatus.awaitingAuthorisation
+          : ConsentStatus.authorised;
+      backend.paymentStatus = (t) => t < const Duration(seconds: 60)
+          ? PaymentStatus.pending
+          : PaymentStatus.completed;
+
+      await run(ConsentType.single);
+
+      expect(manager.state, PaymentState.succeeded);
+    });
+
     test('an unresolved payment cannot be dismissed or paid again', () async {
       backend.paymentStatus = (_) => PaymentStatus.inProcess;
       await run(ConsentType.single);
@@ -414,6 +451,101 @@ void main() {
       },
     );
 
+    test('the return link and the resume together send one request', () async {
+      backend.paymentCreates = [
+        for (var i = 0; i < 6; i++)
+          () {
+            manager.onAppResumed();
+            return http.Response('{}', 503);
+          },
+      ];
+
+      await run(ConsentType.single);
+
+      // One request with its two retries.
+      expect(backend.where('POST', '/payments'), hasLength(3));
+    });
+
+    test('looks for the payment even after slow payment requests', () async {
+      backend.paymentCreates = [
+        for (var i = 0; i < 3; i++)
+          () {
+            backend.now = backend.now.add(const Duration(seconds: 45));
+            backend.consentPaymentId = 'p1';
+            throw http.ClientException('timed out');
+          },
+      ];
+
+      await run(ConsentType.single);
+
+      expect(manager.state, PaymentState.succeeded);
+    });
+
+    test('waits for the Retry-After of a refused payment request', () async {
+      backend.paymentCreates = [
+        () => http.Response('{}', 429, headers: {'retry-after': '30'}),
+      ];
+
+      await run(ConsentType.single);
+
+      expect(backend.sleeps.first, const Duration(seconds: 30));
+    });
+
+    for (final (status, code) in [
+      (401, null),
+      (404, 'order_not_found'),
+      (409, 'BP712'),
+      (422, 'BP002'),
+      (503, 'BP601'),
+    ]) {
+      test(
+        '$status $code after a lost answer still finds the payment',
+        () async {
+          backend.paymentCreates = [
+            () {
+              backend.consentPaymentId = 'p1';
+              throw http.ClientException('connection reset');
+            },
+            for (var i = 0; i < 2; i++)
+              () => http.Response(jsonEncode({'code': code}), status),
+          ];
+
+          await run(ConsentType.single);
+
+          expect(states, isNot(contains(PaymentState.failed)));
+          expect(manager.state, PaymentState.succeeded);
+        },
+      );
+    }
+
+    test(
+      'an order forgotten after a payment request stays unresolved',
+      () async {
+        backend.paymentCreates = [
+          () {
+            backend.consentRead = () =>
+                http.Response(jsonEncode({'code': 'order_not_found'}), 404);
+            return http.Response(jsonEncode({'code': 'order_not_found'}), 404);
+          },
+        ];
+
+        await run(ConsentType.single);
+
+        expect(manager.state, PaymentState.unresolved);
+        expect(await manager.start(ConsentType.single), isNull);
+      },
+    );
+
+    test('a payment counts even if its consent was revoked since', () async {
+      backend.consentStatus = (_) => ConsentStatus.revoked;
+      backend.consentPaymentId = 'p1';
+
+      await run(ConsentType.enduring);
+
+      expect(states, isNot(contains(PaymentState.failed)));
+      expect(manager.state, PaymentState.succeeded);
+    });
+
     test('each payment attempt gets its own key', () async {
       await run(ConsentType.single);
       manager.dismiss();
@@ -468,9 +600,11 @@ void main() {
       expect(manager.canCancel, isTrue);
 
       await manager.cancel();
+      await settle();
 
       expect(backend.where('DELETE', '/consent'), hasLength(1));
       expect(manager.state, PaymentState.cancelled);
+      expect(states, isNot(contains(PaymentState.failed)));
     });
 
     test('says so and keeps tracking when a payment already exists', () async {
@@ -495,15 +629,55 @@ void main() {
       expect(backend.where('POST', '/payments'), isEmpty);
     });
 
-    test('a failed cancel keeps the payment and can be tried again', () async {
-      backend.revoke = () => http.Response('{}', 404);
+    test(
+      'after a failed cancel no payment is taken, even if approved',
+      () async {
+        backend.revoke = () => http.Response('{}', 500);
+        backend.consentStatus = (_) => ConsentStatus.authorised;
+        expect(await manager.start(ConsentType.single), isNotNull);
+
+        await manager.cancel();
+        await settle();
+
+        expect(backend.where('POST', '/payments'), isEmpty);
+        expect(manager.state, PaymentState.unresolved);
+        expect(manager.message, contains("couldn't cancel"));
+
+        backend.revoke = () => http.Response('', 204);
+        expect(manager.canCancel, isTrue);
+        await manager.cancel();
+        await settle();
+        expect(manager.state, PaymentState.cancelled);
+      },
+    );
+
+    test('no payment is taken while a cancel is being sent', () async {
+      final revoked = Completer<void>();
+      backend.holdRevoke = revoked.future;
+      backend.consentStatus = (_) => ConsentStatus.authorised;
       expect(await manager.start(ConsentType.single), isNotNull);
 
-      await manager.cancel();
+      final cancelling = manager.cancel();
+      manager.onReturnFromBank(consentId: 'c1');
+      await pump();
+      expect(backend.where('GET', '/consent'), isNotEmpty);
+      expect(manager.canCancel, isFalse);
+      revoked.complete();
+      await cancelling;
+      await settle();
 
-      expect(manager.state, PaymentState.awaitingAuthorisation);
-      expect(manager.message, contains("couldn't cancel"));
-      expect(manager.canCancel, isTrue);
+      expect(backend.where('POST', '/payments'), isEmpty);
+      expect(manager.state, PaymentState.cancelled);
+    });
+
+    test('a payment found after a successful cancel is followed', () async {
+      backend.consentPaymentId = 'p1';
+      expect(await manager.start(ConsentType.enduring), isNotNull);
+
+      await manager.cancel();
+      await settle();
+
+      expect(manager.state, PaymentState.succeeded);
     });
 
     test(
@@ -513,6 +687,7 @@ void main() {
         expect(manager.state, PaymentState.unresolved);
 
         await manager.cancel();
+        await settle();
 
         expect(manager.state, PaymentState.cancelled);
         manager.dismiss();

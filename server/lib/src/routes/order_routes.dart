@@ -20,6 +20,7 @@ class OrderRoutes {
 
   /// How long an AutoPay consent lasts. Short, because this demo takes one
   /// payment and forgets the consent on restart, so nothing would revoke it.
+  /// The app tells the customer this period.
   static const _enduringValidity = Duration(days: 28);
 
   final BlinkPayClient _client;

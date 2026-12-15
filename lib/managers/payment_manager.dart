@@ -35,15 +35,17 @@ enum PaymentState {
   unresolved,
 }
 
-/// How often and how long the app checks, from the Blink Payments docs: not
+/// How often and how long the app checks. From the Blink Payments docs: not
 /// while the customer is at their bank, then every second once they are back,
-/// for a minute or two at most.
+/// and a payment for a minute or two at most.
 class PaymentTimings {
   final Duration pollInterval;
 
   /// How long to keep checking each time the customer comes back, and again
   /// once a payment exists. After that the state is [PaymentState.unresolved]
-  /// and the outcome is left to the backend, or to the next return.
+  /// and the outcome is left to the backend, or to the next return. A customer
+  /// can take longer than this to approve, so a consent that is still waiting
+  /// is never treated as failed.
   final Duration checkWindow;
 
   const PaymentTimings({
@@ -71,8 +73,14 @@ class _Flow {
   /// to it arrived.
   bool paymentRequested = false;
   bool requestedThisWindow = false;
+
+  /// Once the customer has asked to cancel, the app never asks for a payment,
+  /// even if the revoke fails.
   bool cancelRequested = false;
   bool cancelRefused = false;
+
+  /// False while a cancel is being sent and once it has been answered.
+  bool offerCancel = true;
 
   _Flow({
     required this.orderId,
@@ -140,8 +148,7 @@ class PaymentManager extends ChangeNotifier {
     return flow != null &&
         flow.paymentId == null &&
         !flow.paymentRequested &&
-        !flow.cancelRequested &&
-        !flow.cancelRefused;
+        flow.offerCancel;
   }
 
   /// There is a payment without a final outcome and nothing is checking it.
@@ -178,7 +185,7 @@ class PaymentManager extends ChangeNotifier {
       Log.info(
         'Consent ${consent.consentId} created for order ${order.orderId}',
       );
-      _setState(PaymentState.awaitingAuthorisation, _awaitingMessage);
+      _setState(PaymentState.awaitingAuthorisation, _waitingMessage(_flow!));
       return consent.redirectUri;
     } catch (e) {
       Log.error('Could not start payment', e);
@@ -221,50 +228,46 @@ class PaymentManager extends ChangeNotifier {
   /// as a button, because closing the in-app browser does not always tell the
   /// app that the customer is back.
   void checkNow() {
+    _inBackground = false;
+    _startCheckWindow();
+  }
+
+  void _startCheckWindow() {
     final flow = _flow;
     if (flow == null) return;
-    _inBackground = false;
     flow.deadline = _now().add(timings.checkWindow);
-    flow.requestedThisWindow = false;
+    // The return link and the resume usually arrive together: the second one
+    // only extends the window.
+    if (canCheck) flow.requestedThisWindow = false;
     if (_state == PaymentState.unresolved) {
       flow.paymentId == null
-          ? _setState(PaymentState.awaitingAuthorisation, _awaitingMessage)
+          ? _setState(PaymentState.awaitingAuthorisation, _waitingMessage(flow))
           : _setState(PaymentState.paymentProcessing, _processingMessage);
     }
     _ensureTracking();
   }
 
   /// The customer asked to cancel before approving. Revokes the consent so it
-  /// cannot be approved later. If a payment already exists, keeps tracking it.
+  /// cannot be approved later, then reads it to see how it ended: a payment
+  /// may have been made with it first.
   Future<void> cancel() async {
     final flow = _flow;
     if (!canCancel || flow == null) return;
     flow.cancelRequested = true;
-    notifyListeners();
+    flow.offerCancel = false;
+    _setState(PaymentState.awaitingAuthorisation, _waitingMessage(flow));
 
-    RevokeResult? result;
     try {
-      result = await _service.revokeConsent(flow.orderId);
+      final result = await _service.revokeConsent(flow.orderId);
+      flow.cancelRefused = result == RevokeResult.outcomeExists;
     } catch (e) {
       Log.error('Could not revoke consent ${flow.consentId}', e);
+      flow.offerCancel = true;
     }
-    if (flow != _flow) return;
+    if (flow != _flow || flow.paymentId != null) return;
 
-    if (result == RevokeResult.revoked ||
-        result == RevokeResult.alreadyRevoked) {
-      _endFlow(PaymentState.cancelled, PaymentErrorHelper.cancelled);
-      return;
-    }
-    flow.cancelRequested = false;
-    flow.cancelRefused = result == RevokeResult.outcomeExists;
-    _setState(
-      PaymentState.awaitingAuthorisation,
-      flow.cancelRefused
-          ? 'This payment can no longer be cancelled. Checking its status.'
-          : "We couldn't cancel the payment. If you don't want to pay, don't "
-                'approve it with your bank.',
-    );
-    checkNow();
+    _setState(PaymentState.awaitingAuthorisation, _waitingMessage(flow));
+    _startCheckWindow();
   }
 
   /// Clears a finished or cancelled payment. One without a final outcome stays
@@ -300,13 +303,22 @@ class PaymentManager extends ChangeNotifier {
     final flow = _flow!;
 
     while (flow.paymentId == null) {
-      final (:body, :unreadable, :retryAfter) = await _read(
+      var (:body, :error) = await _read(
         () => _service.getConsent(flow.orderId),
       );
       if (_isStale(generation)) return;
-      if (unreadable) {
-        return _setState(PaymentState.unresolved, _unreadableMessage);
+      if (error != null && !error.isTransient) {
+        // Only this app asks for the payment, so if it has not, an order the
+        // backend no longer knows cannot have been paid.
+        return error.code == 'order_not_found' && !flow.paymentRequested
+            ? _endFlow(PaymentState.failed, PaymentErrorHelper.forError(error))
+            : _setState(PaymentState.unresolved, _unreadableMessage);
       }
+
+      // First, whatever the consent's status: an approved consent can be
+      // revoked after a payment was made with it.
+      flow.paymentId = body?['payment_id'] as String?;
+      if (flow.paymentId != null) break;
 
       final status = body?['status'] as String?;
       if (ConsentStatus.isFailed(status)) {
@@ -317,39 +329,31 @@ class PaymentManager extends ChangeNotifier {
           PaymentErrorHelper.forConsentStatus(status),
         );
       }
-      if (!flow.cancelRequested &&
-          (status == ConsentStatus.authorised ||
-              status == ConsentStatus.consumed)) {
+      if (status == ConsentStatus.authorised ||
+          status == ConsentStatus.consumed) {
         flow.approved = true;
-        // A payment from an earlier request shows up here: a single consent
-        // is Consumed by it, but an enduring one stays Authorised.
-        flow.paymentId = body!['payment_id'] as String?;
-        if (flow.paymentId == null && !flow.requestedThisWindow) {
-          await _createPayment(flow);
+        if (!flow.cancelRequested && !flow.requestedThisWindow) {
+          error = await _createPayment(flow);
           if (_isStale(generation)) return;
+          if (flow.paymentId != null) break;
+          // The request may have used up the window, and the consent has to be
+          // read after it to find the payment.
+          flow.deadline = _now().add(timings.checkWindow);
         }
-        if (flow.paymentId != null) break;
       }
 
-      if (!await _waitForNextCheck(
-        flow,
-        generation,
-        retryAfter,
-        flow.approved ? _unconfirmedMessage : _noAnswerMessage,
-      )) {
-        return;
-      }
+      if (!await _waitForNextCheck(flow, generation, error?.retryAfter)) return;
     }
 
     _setState(PaymentState.paymentProcessing, _processingMessage);
     flow.deadline = _now().add(timings.checkWindow);
 
     while (!_inBackground) {
-      final (:body, :unreadable, :retryAfter) = await _read(
+      final (:body, :error) = await _read(
         () => _service.getPayment(flow.orderId, flow.paymentId!),
       );
       if (_isStale(generation)) return;
-      if (unreadable) {
+      if (error != null && !error.isTransient) {
         return _setState(PaymentState.unresolved, _unreadableMessage);
       }
 
@@ -364,31 +368,23 @@ class PaymentManager extends ChangeNotifier {
       if (status == PaymentStatus.rejected) {
         return _endFlow(PaymentState.failed, PaymentErrorHelper.bankDeclined);
       }
-      if (!await _waitForNextCheck(
-        flow,
-        generation,
-        retryAfter,
-        _stillProcessingMessage,
-      )) {
-        return;
-      }
+      if (!await _waitForNextCheck(flow, generation, error?.retryAfter)) return;
     }
   }
 
   /// Waits until the next check is due. Returns false if checking must stop:
-  /// the window is over (shown as unresolved, with [unresolvedMessage]), the
-  /// flow has ended or the app is in the background.
+  /// the window is over (shown as unresolved), the flow has ended or the app
+  /// is in the background.
   Future<bool> _waitForNextCheck(
     _Flow flow,
     int generation,
     Duration? retryAfter,
-    String unresolvedMessage,
   ) async {
     final wait = retryAfter != null && retryAfter > timings.pollInterval
         ? retryAfter
         : timings.pollInterval;
     if (_now().add(wait).isAfter(flow.deadline)) {
-      _setState(PaymentState.unresolved, unresolvedMessage);
+      _setState(PaymentState.unresolved, _unresolvedMessage(flow));
       return false;
     }
     await _sleep(wait);
@@ -396,11 +392,12 @@ class PaymentManager extends ChangeNotifier {
   }
 
   /// Creates the payment, reusing the flow's idempotency key. Leaves
-  /// [_Flow.paymentId] null when the outcome is not known yet. The consent
-  /// checks then look for the payment, and the request is sent again, with the
-  /// same key, only in the next check window: the service has already retried
-  /// it, so more attempts now would only add load.
-  Future<void> _createPayment(_Flow flow) async {
+  /// [_Flow.paymentId] null when the outcome is not known yet, and returns the
+  /// error if there was one. The consent checks then look for the payment, and
+  /// the request is sent again, with the same key, only in the next check
+  /// window: the service has already retried it, so more attempts now would
+  /// only add load.
+  Future<BlinkPayApiException?> _createPayment(_Flow flow) async {
     flow.paymentRequested = true;
     flow.requestedThisWindow = true;
     notifyListeners();
@@ -413,49 +410,63 @@ class PaymentManager extends ChangeNotifier {
     } on BlinkPayNetworkException catch (e) {
       Log.info('Payment create outcome unknown, will re-check: $e');
     } on BlinkPayApiException catch (e) {
-      // 2xx without an ID, 409 (an earlier request with this key, or on this
-      // consent, made or is making the payment) and BP002 (the consent is used
-      // up, maybe by that payment) all mean a payment may exist: the consent
-      // will show it.
-      if (e.statusCode < 400 ||
-          e.statusCode == 409 ||
-          e.statusCode == 429 ||
-          e.statusCode >= 500 ||
-          e.code == 'BP002') {
+      // Only a 400 or 422 says that this request made no payment, and not even
+      // BP002 does: the consent is used up, maybe by this payment. Anything
+      // else (no ID, 409, 429, 5xx, or a 401 or 404 on a retry after a lost
+      // answer) leaves it open: the consent will show the payment, if any.
+      final refused = e.statusCode == 400 || e.statusCode == 422;
+      if (!refused || e.code == 'BP002') {
         Log.info('Payment create not confirmed, will re-check: $e');
-        return;
+        return e;
       }
       Log.error('Payment create rejected', e);
-      if (flow != _flow) return;
+      if (flow != _flow) return e;
       _endFlow(PaymentState.failed, PaymentErrorHelper.forError(e));
     }
+    return null;
   }
 
-  /// Reads a status. [body] is null after a transient failure (try again, but
-  /// not before [retryAfter]); [unreadable] means the backend cannot answer for
-  /// this order.
-  Future<({Map<String, dynamic>? body, bool unreadable, Duration? retryAfter})>
-  _read(Future<Map<String, dynamic>> Function() read) async {
+  /// Reads a status. [body] is null when there was no usable answer.
+  Future<({Map<String, dynamic>? body, BlinkPayApiException? error})> _read(
+    Future<Map<String, dynamic>> Function() read,
+  ) async {
     try {
-      return (body: await read(), unreadable: false, retryAfter: null);
+      return (body: await read(), error: null);
     } on BlinkPayApiException catch (e) {
       Log.info('Status read failed: $e');
-      final transient =
-          e.statusCode < 400 || e.statusCode == 429 || e.statusCode >= 500;
-      return (body: null, unreadable: !transient, retryAfter: e.retryAfter);
+      return (body: null, error: e);
     } on BlinkPayNetworkException catch (e) {
       Log.info('Status read failed: $e');
-      return (body: null, unreadable: false, retryAfter: null);
+      return (body: null, error: null);
     }
   }
 
-  String get _awaitingMessage {
-    final total = _flow?.total;
-    final ask = _flow?.type == ConsentType.enduring
-        ? 'Approve AutoPay with your bank: up to \$$total each fortnight, '
-              'starting with a payment of \$$total now.'
-        : 'Approve the payment of \$$total with your bank.';
+  String _waitingMessage(_Flow flow) {
+    if (flow.cancelRefused) {
+      return 'This payment can no longer be cancelled. Checking its status.';
+    }
+    if (flow.cancelRequested) {
+      return flow.offerCancel
+          ? _notCancelledMessage
+          : 'Cancelling the payment.';
+    }
+    if (flow.approved) {
+      return 'Your bank has approved the payment. Checking that it went '
+          'through.';
+    }
+    // The 28 days are the backend's AutoPay consent expiry.
+    final ask = flow.type == ConsentType.enduring
+        ? 'Approve AutoPay with your bank: up to \$${flow.total} each '
+              'fortnight for 28 days, starting with a payment of '
+              '\$${flow.total} now.'
+        : 'Approve the payment of \$${flow.total} with your bank.';
     return '$ask You can switch to your banking app and come back here.';
+  }
+
+  String _unresolvedMessage(_Flow flow) {
+    if (flow.paymentId != null) return _stillProcessingMessage;
+    if (flow.cancelRequested && flow.offerCancel) return _notCancelledMessage;
+    return flow.approved ? _unconfirmedMessage : _noAnswerMessage;
   }
 
   static const String _noAnswerMessage =
@@ -469,6 +480,9 @@ class PaymentManager extends ChangeNotifier {
   static const String _stillProcessingMessage =
       'Your bank is still processing the payment. You do not need to pay '
       'again: the merchant will confirm it once it completes.';
+
+  static const String _notCancelledMessage =
+      "We couldn't cancel this payment yet. Please try cancelling it again.";
 
   static const String _processingMessage =
       'Payment submitted. Waiting for your bank to confirm it.';

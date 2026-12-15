@@ -16,6 +16,10 @@ class BlinkPayClient {
   static const Duration _tokenRequestTimeout = Duration(seconds: 10);
   static const Duration _apiRequestTimeout = Duration(seconds: 30);
 
+  /// Renews a token this long before it expires, so that it cannot expire on
+  /// the way to the API.
+  static const Duration _tokenExpiryMargin = Duration(seconds: 60);
+
   // Token state — same caching + mutex pattern as the original Flutter
   // BlinkPayService to handle concurrent requests safely.
   String? _accessToken;
@@ -70,19 +74,31 @@ class BlinkPayClient {
         .timeout(_tokenRequestTimeout);
 
     if (response.statusCode == 200) {
-      final data = jsonDecode(response.body) as Map<String, dynamic>;
-      _accessToken = data['access_token'] as String;
-      _tokenExpiry = DateTime.now().add(
-        Duration(seconds: data['expires_in'] as int),
-      );
+      final String token;
+      final int expiresIn;
+      try {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        token = data['access_token'] as String;
+        expiresIn = data['expires_in'] as int;
+      } catch (_) {
+        // The original error can quote the response, and so the token.
+        throw Exception('Failed to read the BlinkPay token response');
+      }
+      _accessToken = token;
+      _tokenExpiry = DateTime.now()
+          .add(Duration(seconds: expiresIn))
+          .subtract(_tokenExpiryMargin);
       print('[BlinkPayClient] Access token refreshed successfully');
-      return _accessToken!;
+      return token;
     }
 
     throw Exception('Failed to get BlinkPay token: ${response.statusCode}');
   }
 
   /// Sends a request to the Blink Payments API with a valid Bearer token.
+  ///
+  /// A 401 means the token was not accepted and nothing was done, so the
+  /// request is sent once more with a new token.
   ///
   /// Returns the raw [http.Response] so route handlers can relay the status
   /// code, body and `Retry-After` back to the app.
@@ -93,6 +109,21 @@ class BlinkPayClient {
     String? idempotencyKey,
   }) async {
     final token = await _getToken();
+    final response = await _request(method, path, token, body, idempotencyKey);
+    if (response.statusCode != 401) return response;
+
+    if (_accessToken == token) _accessToken = null;
+    final newToken = await _getToken();
+    return _request(method, path, newToken, body, idempotencyKey);
+  }
+
+  Future<http.Response> _request(
+    String method,
+    String path,
+    String token,
+    String? body,
+    String? idempotencyKey,
+  ) async {
     final url = Uri.https(config.blinkPayApiUrl, path);
 
     final headers = <String, String>{

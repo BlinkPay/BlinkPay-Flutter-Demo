@@ -46,6 +46,8 @@
     <key>UIApplicationSupportsIndirectInputEvents</key>
     <true/>
     <!-- Deep linking URL Types -->
+    <key>FlutterDeepLinkingEnabled</key>
+    <false/>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

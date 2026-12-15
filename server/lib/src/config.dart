@@ -13,7 +13,8 @@ class ServerConfig {
   final String unitPrice;
 
   /// Where Blink Payments sends the customer after the bank. It must be
-  /// registered for your client in the Merchant Portal (Settings > API).
+  /// registered for your client in the Merchant Portal (Settings > API
+  /// Settings, Whitelisted Redirect URLs).
   final String redirectUri;
 
   ServerConfig({

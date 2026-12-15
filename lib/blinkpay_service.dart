@@ -47,6 +47,11 @@ class BlinkPayApiException implements Exception {
     );
   }
 
+  /// The same request may work later: rate limiting, a server problem, or a
+  /// success status without a usable body.
+  bool get isTransient =>
+      statusCode < 400 || statusCode == 429 || statusCode >= 500;
+
   @override
   String toString() => 'BlinkPayApiException($statusCode, $code): $message';
 }
@@ -66,9 +71,10 @@ class BlinkPayNetworkException implements Exception {
 ///
 /// Retry policy: at most [maxRetries] retries. 429 and 5xx responses and
 /// network failures back off exponentially (0.5 s, then 1 s), or for as long
-/// as the response's `Retry-After` if that is longer. Any other 4xx is never retried, because sending the same
-/// request again cannot fix it. A POST is only retried when it carries an
-/// idempotency key, so a retry can never create a second consent or payment.
+/// as the response's `Retry-After` if that is longer. Any other 4xx is never
+/// retried, because sending the same request again cannot fix it. A POST is
+/// only retried when it carries an idempotency key, so a retry can never
+/// create a second consent or payment.
 class BlinkPayService {
   /// Longer than the backend's own timeouts (10 s for a token plus 30 s for
   /// the API call), so that its answer arrives before the app gives up.
@@ -220,7 +226,7 @@ class BlinkPayService {
       }
 
       if (response.statusCode >= 200 && response.statusCode < 300) {
-        if (response.body.isEmpty) return const {};
+        if (response.bodyBytes.isEmpty) return const {};
         return _decodeObject(response);
       }
 

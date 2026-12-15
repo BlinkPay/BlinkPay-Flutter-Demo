@@ -138,11 +138,12 @@ The rules the app follows, from the Blink Payments consent and payment lifecycle
 
 - **Only `AcceptedSettlementCompleted` means paid; `Rejected` means failed.** `Pending` and `AcceptedSettlementInProcess` mean the payment is in flight. A `Consumed` consent only means a payment was made with it, not that the payment succeeded.
 - **Don't poll while the customer is at their bank.** The app starts checking when the customer comes back: on the return link, or when the app returns to the foreground. It reads the consent at once, then every second, and stops if the customer leaves the app again.
-- **Waiting for the customer is not a failure.** While the consent is `GatewayAwaitingSubmission` or `AwaitingAuthorisation`, the customer may still approve it, perhaps in their banking app. The app never revokes it or reports a failure on its own. If there is no answer 2 minutes after the customer came back, it says so and stops. Coming back to the app again, or tapping **Check again**, starts another 2 minutes. A consent that is never approved ends by itself: the gateway gives the customer 15 minutes to choose a bank, and then the bank's own authorisation window (about 4 to 10 minutes) applies.
+- **Waiting for the customer is not a failure.** While the consent is `GatewayAwaitingSubmission` or `AwaitingAuthorisation`, the customer may still approve it, perhaps in their banking app. The app never revokes it or reports a failure on its own. If there is no answer 2 minutes after the customer came back (this demo's own limit, not a deadline for the customer), it says so and stops. Coming back to the app again, or tapping **Check again**, starts another 2 minutes. A consent that is never approved ends by itself: the gateway gives the customer 15 minutes to choose a bank, and then the bank's own authorisation window (about 4 to 10 minutes) applies.
 - **Most payments finish within seconds, but not all.** Once the payment exists the app reads it at once, then every second for up to 2 minutes. A payment made late in the day may not settle until the next morning. If the payment is not final by then, the app shows that it is still processing and stops. It does not revoke anything or call it failed.
-- **No second payment until the first is final.** While the outcome is unknown the app offers **Check again** instead of OK, and the pay buttons stay disabled. Otherwise the customer could pay twice for the same cart.
+- **No second payment until the first is final.** While the outcome is unknown the app offers **Check again** instead of OK, and the pay buttons stay disabled. Otherwise the customer could pay twice for the same cart. This guard lives in the app's memory, so it ends if the app is closed: in production the backend must also refuse a new payment for the same cart until the first is final.
 - **The backend decides the final outcome.** Mobile apps get closed. See [what production apps add](#security-notes): the backend finishes what the app started and runs a periodic wash-up over payments still `Pending` or `AcceptedSettlementInProcess` (every 12 hours is a sensible default), before marking orders paid.
-- **The customer can cancel before approving.** Cancel revokes the consent so it cannot be approved later. If the revoke is refused because a payment already exists (`409`) or the consent has already ended (`422`), the app says so and reads the outcome instead of assuming it. Cancel is not offered once the app has asked for a payment.
+- **The customer can cancel before approving.** Cancel revokes the consent so it cannot be approved later, and the app then reads the consent to see how it ended rather than assuming it. The revoke can be refused because a payment already exists (`409`) or the consent has already ended (`422`). If the revoke fails, the customer can try it again, and the app does not ask for the payment in the meantime. Cancel is not offered once the app has asked for a payment.
+- **A payment counts even if its consent has ended.** A consent can be revoked after a payment was made with it, so the app looks for a payment before it reads anything into the consent's status.
 
 ## Retries and Idempotency
 
@@ -150,6 +151,7 @@ The rules the app follows, from the Blink Payments consent and payment lifecycle
 - **One payment per order.** The backend remembers the key an order's payment was requested with and answers any other key with `409 payment_exists`, so neither a bug in the app nor a modified app can take a second payment. Paying again after a failure takes a new order.
 - **At most 2 retries.** `429` and `5xx` responses and network failures back off exponentially (0.5 s, then 1 s), or for the response's `Retry-After` if that is longer. If `Retry-After` is longer than 10 seconds the app gives up rather than keep the customer waiting, and does not check again by itself before that time. Any other `4xx` is never retried, because sending the same request again cannot fix it. A POST is only retried when it carries an idempotency key.
 - **No endless retries of the payment request.** If those retries fail too, the app looks for the payment on the consent, and sends the request again (with the same key) only after the customer comes back or taps **Check again**.
+- **Only a `400` or `422` means the payment request was refused.** After a lost answer, a `401` or `404` on the retry says nothing about the first attempt, so the app keeps checking instead of showing a failure.
 - **Messages come from the error code.** Blink Payments errors carry a `code` such as `BP214` or `BP036`. The app chooses the customer's message from that code, then from the HTTP status, and never from the wording of the `message`.
 
 ## Deep Linking Setup
@@ -194,6 +196,12 @@ Also add under `<manifest>` so the app can open HTTPS URLs in Custom Tabs:
 </queries>
 ```
 
+Turn off Flutter's own deep linking, inside the same `<activity>`. `app_links` handles the return link; left on, Flutter would also open it as a route, on top of the payment in progress:
+
+```xml
+<meta-data android:name="flutter_deeplinking_enabled" android:value="false" />
+```
+
 > **Note:** `android:launchMode="singleTop"` matters: without it, the deep link may open a second instance of your activity instead of returning to the existing one.
 
 ### iOS: `ios/Runner/Info.plist`
@@ -212,6 +220,13 @@ Register your URL scheme so iOS routes it to the app:
         </array>
     </dict>
 </array>
+```
+
+Turn off Flutter's own deep linking here too:
+
+```xml
+<key>FlutterDeepLinkingEnabled</key>
+<false/>
 ```
 
 ### iOS: `ios/Runner/AppDelegate.swift` (close Safari on return)
@@ -261,13 +276,13 @@ Whatever scheme you choose, register it yourself in the [Merchant Portal](https:
 - Prices orders and sets the PCR and redirect URI on the server
 - Scopes every consent and payment call to an order the app created, and allows one payment per order
 - Returns only statuses and IDs to the app, not the full consent or payment
-- Gives AutoPay consents an expiry (28 days)
+- Gives AutoPay consents an expiry, and tells the customer what it is (28 days here; choose the period your customers agree to)
 - Sends idempotency keys on consent and payment creation
 
 **What production apps add:**
 - Real user authentication between the app and the backend, and orders tied to the signed-in customer
 - HTTPS/TLS between the app and the backend (this demo uses HTTP on your local network)
-- Orders, consents and payments stored in a database. This demo keeps them in memory
+- Orders, consents and payments stored in a database. This demo keeps them in memory, and the app keeps the payment in progress in memory too: if it is closed, it forgets the payment and lets the customer start another
 - **The payment created by the backend, not the app.** Here the app asks for the payment when the customer comes back, so if the app is closed first, the customer has approved a payment that is never taken. In production the backend creates the payment as soon as the consent is `Authorised`, whichever of these tells it first: the app coming back, a [webhook](https://merchants.blinkpay.co.nz/docs/debit/guides/webhooks), or a periodic sweep over stored consents
 - Server-side outcome tracking: the backend reads each payment to its final status, with a wash-up for the late ones
 - For AutoPay, the enduring consent stored against the customer, so that later payments can use it and the customer can cancel it (revoke it) at any time

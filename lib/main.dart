@@ -280,7 +280,7 @@ class _BlinkPayDemoState extends State<BlinkPayDemo> with WidgetsBindingObserver
       Log.info('Opening the gateway for consent ${_paymentManager.consentId}');
       await _launchUrlInternal(context, redirectUrl);
     } catch (e) {
-      _paymentManager.onBrowserFailed(e);
+      if (mounted) _paymentManager.onBrowserFailed(e);
     }
   }
 

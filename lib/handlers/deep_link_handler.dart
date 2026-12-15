@@ -21,6 +21,16 @@ class DeepLinkHandler {
     _initListener();
   }
 
+  /// Whether [uri] is the return link: the same scheme, host and path as the
+  /// registered redirect URI, whatever its query.
+  static bool isReturnLink(Uri uri) {
+    final expected = Uri.parse(Environment.redirectUri);
+    String path(Uri u) => u.path == '/' ? '' : u.path;
+    return uri.scheme == expected.scheme &&
+        uri.host == expected.host &&
+        path(uri) == path(expected);
+  }
+
   /// Initialises the deep link listener stream.
   void _initListener() {
     Log.info('Initialising deep link listener...');
@@ -33,7 +43,7 @@ class DeepLinkHandler {
         Log.info('Received deep link: $uri');
 
         // Check if it's our expected redirect URI
-        if (uri.toString().startsWith(Environment.redirectUri)) {
+        if (isReturnLink(uri)) {
           final error = uri.queryParameters['error'];
           final consentIdFromUri = uri.queryParameters['cid'];
           final errorDescription = uri.queryParameters['error_description'];

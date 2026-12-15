@@ -172,8 +172,18 @@ void main() {
     }
 
     test('a 2xx that is not a JSON object is an API error', () async {
-      for (final body in ['<html>', '[]']) {
-        responses = [() => http.Response(body, 200)];
+      for (final body in [
+        utf8.encode('<html>'),
+        utf8.encode('[]'),
+        [0x7b, 0xff], // not UTF-8
+      ]) {
+        responses = [
+          () => http.Response.bytes(
+            body,
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          ),
+        ];
 
         await expectLater(
           service().getConsent('o1'),

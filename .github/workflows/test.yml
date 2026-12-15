@@ -25,15 +25,19 @@ jobs:
           git clone --quiet --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
 
-      - name: App
+      # Both first: `flutter analyze` also covers server/.
+      - name: Get packages
         run: |
           flutter pub get --enforce-lockfile
+          dart pub get --enforce-lockfile --directory server
+
+      - name: App
+        run: |
           flutter analyze
           flutter test
 
       - name: Backend
         working-directory: server
         run: |
-          dart pub get --enforce-lockfile
           dart analyze
           dart test
