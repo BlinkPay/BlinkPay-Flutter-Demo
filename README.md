@@ -35,7 +35,7 @@ SERVER_PORT=4567
 UNIT_PRICE=1.00
 ```
 
-In the [Merchant Portal](https://merchants.blinkpay.co.nz/settings/api), under Settings > API, add `blinkpaydemo://callback` to your redirect URIs, copy the client ID, and rotate and copy the secret.
+In the [Merchant Portal](https://merchants.blinkpay.co.nz/settings/api), under Settings > API Settings, add `blinkpaydemo://callback` to the Whitelisted Redirect URLs, copy the client ID, and rotate and copy the secret.
 
 To try it in the sandbox, choose **PNZ** at the gateway and log in as `user01` with password `password`.
 
@@ -89,10 +89,10 @@ All under `/api/`, all requiring `Authorization: Bearer <APP_API_KEY>`:
 |---|---|---|
 | POST | `/orders` `{"quantity": n}` | Prices the cart and creates an order |
 | POST | `/orders/<order_id>/consent` `{"type": "single" \| "enduring"}` | Creates a gateway consent for the order (needs `idempotency-key`) |
-| GET | `/orders/<order_id>/consent` | Reads the consent and its `payments` |
+| GET | `/orders/<order_id>/consent` | Reads the consent's `status`, and the `payment_id` once there is one |
 | DELETE | `/orders/<order_id>/consent` | Revokes the consent (customer cancelled) |
-| POST | `/orders/<order_id>/payments` | Creates the payment (needs `idempotency-key`) |
-| GET | `/orders/<order_id>/payments/<payment_id>` | Reads the payment, if it belongs to the order |
+| POST | `/orders/<order_id>/payments` | Creates the order's one payment (needs `idempotency-key`; a different key gets `409 payment_exists`) |
+| GET | `/orders/<order_id>/payments/<payment_id>` | Reads the payment's `status`, if it belongs to the order |
 
 Orders are kept in memory, so they are lost when the server restarts. A real backend stores orders, consent IDs and payment IDs in its database.
 
@@ -112,40 +112,44 @@ sequenceDiagram
     BP-->>Backend: consent_id, redirect_uri
     Backend-->>App: redirect_uri
     App->>Bank: Open redirect_uri in the in-app browser
-    loop Every 3 s until a terminal status
+    Note over Bank: Customer chooses a bank and approves.<br/>The app does not poll.
+    Bank-->>App: blinkpaydemo://callback?cid=…, or the customer comes back by hand
+    loop At once, then every second, up to 2 minutes
         App->>Backend: Read consent
     end
-    Note over Bank: Customer chooses a bank and approves
-    Bank-->>App: blinkpaydemo://callback?cid=…
     App->>Backend: Create payment (idempotency-key)
     Backend->>BP: Create payment
-    loop Every 30 s, up to 2 minutes
+    loop At once, then every second, up to 2 minutes
         App->>Backend: Read payment
     end
 ```
 
 ### In-app browser, not a WebView
 
-The gateway opens in **SFSafariViewController** on iOS and **Chrome Custom Tabs** on Android, through [`flutter_custom_tabs`](https://pub.dev/packages/flutter_custom_tabs). The app cannot read or change the bank's pages there, and the customer gets the system browser's cookies and saved passwords. WebViews are technically possible but not recommended, and iframes do not work at all because bank content security policies block them. In other frameworks use the equivalent: `SFSafariViewController` in Swift, Custom Tabs (`androidx.browser`) in Kotlin, and an in-app browser package such as `expo-web-browser` in React Native.
+The gateway opens in **SFSafariViewController** on iOS and **Chrome Custom Tabs** on Android, through [`flutter_custom_tabs`](https://pub.dev/packages/flutter_custom_tabs). The app cannot read or change the bank's pages there, and the customer gets the system browser's cookies and saved passwords. Embedded WebViews and iframes are not supported: never show Blink Payments or bank pages in one. In other frameworks use the equivalent: `SFSafariViewController` or `ASWebAuthenticationSession` in Swift, Custom Tabs (`androidx.browser`) in Kotlin, and an in-app browser package such as `expo-web-browser` in React Native.
 
 ### Returning to the app
 
-The consent's `redirect_uri` is a custom scheme (`blinkpaydemo://callback`) registered by the app. When the customer finishes, the gateway opens it with the consent ID in `cid`, and the app checks the status. The return URL says nothing reliable about the outcome, even when it carries an `error`: the app always reads the consent status from the backend. The customer may also come back by switching apps or closing the browser without any return URL, so the app checks again whenever it returns to the foreground.
+The consent's `redirect_uri` is a custom scheme (`blinkpaydemo://callback`) registered by the app. When the customer finishes, the gateway opens it with the consent ID in `cid`, and the app checks the status. The return URL says nothing reliable about the outcome, even when it carries an `error`: the app always reads the consent status from the backend. The customer may also come back by switching apps or closing the browser without any return URL, so the app also checks whenever it returns to the foreground, and offers a **Check now** button in case the platform does not report the return.
 
 ## Outcome Handling
 
 The rules the app follows, from the Blink Payments consent and payment lifecycle docs:
 
 - **Only `AcceptedSettlementCompleted` means paid; `Rejected` means failed.** `Pending` and `AcceptedSettlementInProcess` mean the payment is in flight. A `Consumed` consent only means a payment was made with it, not that the payment succeeded.
-- **Waiting for the customer is not a failure.** While the consent is `GatewayAwaitingSubmission` or `AwaitingAuthorisation`, the customer may still approve it, perhaps in their banking app. The app checks the consent **no more often than every 3 seconds** until it reaches a terminal status. It never revokes it or reports a failure on its own. The gateway gives the customer 15 minutes to choose a bank, and only then does the bank's own authorisation window (4 to 10 minutes) start, so the app keeps checking for 15 minutes and for at least 10 minutes after the consent reaches the bank. If it still has no answer, it says so and stops, without treating the payment as failed.
-- **Settlement takes time.** Once the payment exists the app checks it **every 30 seconds** for up to 2 minutes. Settlement usually takes 1 to 2 hours and, late in the day, can wait until the next morning. If the payment has not settled by then, the app shows that it is still processing and stops. It does not revoke anything or call it failed.
-- **The backend decides the final outcome.** Mobile apps get closed. A production backend keeps polling the payment every 30 to 60 seconds, and runs a periodic wash-up over payments still `Pending` or `AcceptedSettlementInProcess` (every 12 hours is a sensible default), before marking orders paid.
-- **The customer can cancel before approving.** Cancel revokes the consent so it cannot be approved later. If the revoke is refused because a payment already exists (`409`) or the consent has already ended (`422`), the app reads the outcome instead of assuming it.
+- **Don't poll while the customer is at their bank.** The app starts checking when the customer comes back: on the return link, or when the app returns to the foreground. It reads the consent at once, then every second, and stops if the customer leaves the app again.
+- **Waiting for the customer is not a failure.** While the consent is `GatewayAwaitingSubmission` or `AwaitingAuthorisation`, the customer may still approve it, perhaps in their banking app. The app never revokes it or reports a failure on its own. If there is no answer 2 minutes after the customer came back, it says so and stops. Coming back to the app again, or tapping **Check again**, starts another 2 minutes. A consent that is never approved ends by itself: the gateway gives the customer 15 minutes to choose a bank, and then the bank's own authorisation window (about 4 to 10 minutes) applies.
+- **Most payments finish within seconds, but not all.** Once the payment exists the app reads it at once, then every second for up to 2 minutes. A payment made late in the day may not settle until the next morning. If the payment is not final by then, the app shows that it is still processing and stops. It does not revoke anything or call it failed.
+- **No second payment until the first is final.** While the outcome is unknown the app offers **Check again** instead of OK, and the pay buttons stay disabled. Otherwise the customer could pay twice for the same cart.
+- **The backend decides the final outcome.** Mobile apps get closed. See [what production apps add](#security-notes): the backend finishes what the app started and runs a periodic wash-up over payments still `Pending` or `AcceptedSettlementInProcess` (every 12 hours is a sensible default), before marking orders paid.
+- **The customer can cancel before approving.** Cancel revokes the consent so it cannot be approved later. If the revoke is refused because a payment already exists (`409`) or the consent has already ended (`422`), the app says so and reads the outcome instead of assuming it. Cancel is not offered once the app has asked for a payment.
 
 ## Retries and Idempotency
 
 - **One idempotency key per payment attempt.** The app sends a fresh UUID in the `idempotency-key` header when it creates a consent or a payment, and the backend forwards it to Blink Payments. Every retry of that attempt reuses the same key, including retries from a later check or after the app resumes, so a timeout followed by a retry returns the original payment instead of creating a second one.
-- **At most 2 retries.** `5xx` responses and network failures back off exponentially (0.5 s, then 1 s). A `429` waits for its `Retry-After` header, or gives up if that is longer than 10 seconds rather than keep the customer waiting. Any other `4xx` is never retried, because sending the same request again cannot fix it. A POST is only retried when it carries an idempotency key.
+- **One payment per order.** The backend remembers the key an order's payment was requested with and answers any other key with `409 payment_exists`, so neither a bug in the app nor a modified app can take a second payment. Paying again after a failure takes a new order.
+- **At most 2 retries.** `429` and `5xx` responses and network failures back off exponentially (0.5 s, then 1 s), or for the response's `Retry-After` if that is longer. If `Retry-After` is longer than 10 seconds the app gives up rather than keep the customer waiting, and does not check again by itself before that time. Any other `4xx` is never retried, because sending the same request again cannot fix it. A POST is only retried when it carries an idempotency key.
+- **No endless retries of the payment request.** If those retries fail too, the app looks for the payment on the consent, and sends the request again (with the same key) only after the customer comes back or taps **Check again**.
 - **Messages come from the error code.** Blink Payments errors carry a `code` such as `BP214` or `BP036`. The app chooses the customer's message from that code, then from the HTTP status, and never from the wording of the `message`.
 
 ## Deep Linking Setup
@@ -246,7 +250,7 @@ func dismissSafariViewControllerIfPresent() {
 
 ### Redirect URI registration
 
-Whatever scheme you choose, register it as a redirect URI in the [Merchant Portal](https://merchants.blinkpay.co.nz/settings/api) under Settings > API, and set it as `APP_REDIRECT_URI` on the backend. It must match exactly (for example `your_scheme://callback`). For production, contact support@blinkpay.co.nz so the banks can whitelist it.
+Whatever scheme you choose, register it yourself in the [Merchant Portal](https://merchants.blinkpay.co.nz/settings/api) under Settings > API Settings, in the environment's **Whitelisted Redirect URLs**, and set it as `APP_REDIRECT_URI` on the backend. Sandbox and production have separate lists. The scheme and host must match a registered entry exactly and the path must start with the registered one, in whole segments: registering `your_scheme://callback` also allows `your_scheme://callback/done`, but not `your_scheme://callbackdone`. Banks do not need to whitelist it.
 
 ## Security Notes
 
@@ -255,13 +259,18 @@ Whatever scheme you choose, register it as a redirect URI in the [Merchant Porta
 **What the demo does:**
 - Keeps the Blink Payments `client_id` and `client_secret` on the server only
 - Prices orders and sets the PCR and redirect URI on the server
-- Scopes every consent and payment call to an order the app created
+- Scopes every consent and payment call to an order the app created, and allows one payment per order
+- Returns only statuses and IDs to the app, not the full consent or payment
+- Gives AutoPay consents an expiry (28 days)
 - Sends idempotency keys on consent and payment creation
 
 **What production apps add:**
 - Real user authentication between the app and the backend, and orders tied to the signed-in customer
 - HTTPS/TLS between the app and the backend (this demo uses HTTP on your local network)
-- Orders, consents and payments stored in a database, with server-side outcome tracking and a wash-up
+- Orders, consents and payments stored in a database. This demo keeps them in memory
+- **The payment created by the backend, not the app.** Here the app asks for the payment when the customer comes back, so if the app is closed first, the customer has approved a payment that is never taken. In production the backend creates the payment as soon as the consent is `Authorised`, whichever of these tells it first: the app coming back, a [webhook](https://merchants.blinkpay.co.nz/docs/debit/guides/webhooks), or a periodic sweep over stored consents
+- Server-side outcome tracking: the backend reads each payment to its final status, with a wash-up for the late ones
+- For AutoPay, the enduring consent stored against the customer, so that later payments can use it and the customer can cancel it (revoke it) at any time
 - Rate limiting and request validation on the backend
 - A secrets manager for the server's credentials
 - PCR values without customer personal data (they appear on bank statements)
@@ -288,7 +297,7 @@ Whatever scheme you choose, register it as a redirect URI in the [Merchant Porta
 │   └── widgets/
 │       ├── loading_overlay.dart      # Loading spinner overlay
 │       ├── payment_buttons.dart      # PayNow / AutoPay buttons
-│       ├── payment_status_panel.dart # Payment progress, Cancel and OK
+│       ├── payment_status_panel.dart # Payment progress, Check again, Cancel and OK
 │       └── product_card.dart         # Product display with cart controls
 ├── server/                           # Dart Shelf backend
 │   ├── bin/server.dart               # Server entry point

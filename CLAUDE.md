@@ -60,7 +60,7 @@ flutter run --dart-define=BACKEND_URL=http://10.0.2.2:4567 --dart-define=APP_API
 | `lib/widgets/` | UI components (product card, payment buttons, payment status panel, loading overlay) |
 | `lib/utils/` | Logging and error helpers |
 | `server/bin/server.dart` | Server entry point |
-| `server/lib/src/blinkpay_client.dart` | Server-side BlinkPay API client with OAuth2 token management |
+| `server/lib/src/blinkpay_client.dart` | Server-side Blink Payments API client with OAuth2 token management |
 | `server/lib/src/config.dart` | Server configuration from .env |
 | `server/lib/src/middleware/auth_middleware.dart` | API key validation middleware |
 | `server/lib/src/orders.dart` | In-memory orders, pricing and PCR |
@@ -74,10 +74,10 @@ All routes are mounted under `/api/` and need `Authorization: Bearer <APP_API_KE
 |--------|------|------|
 | POST | `/api/orders` `{"quantity": n}` | Price the cart, create an order |
 | POST | `/api/orders/<id>/consent` `{"type": "single"\|"enduring"}` | Create a gateway consent (needs `idempotency-key`) |
-| GET | `/api/orders/<id>/consent` | Read the consent |
+| GET | `/api/orders/<id>/consent` | Read the consent's `status` and `payment_id` |
 | DELETE | `/api/orders/<id>/consent` | Revoke the consent |
-| POST | `/api/orders/<id>/payments` | Create the payment (needs `idempotency-key`) |
-| GET | `/api/orders/<id>/payments/<payment_id>` | Read a payment of this order |
+| POST | `/api/orders/<id>/payments` | Create the order's one payment (needs `idempotency-key`; another key gets `409 payment_exists`) |
+| GET | `/api/orders/<id>/payments/<payment_id>` | Read the `status` of this order's payment |
 
 ## Security Notes
 
