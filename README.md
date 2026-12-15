@@ -326,6 +326,8 @@ flutter test                 # App: outcome handling, retries, idempotency, erro
 cd server && dart test       # Backend: pricing, PCR, idempotency-key forwarding, ownership
 ```
 
+GitHub Actions runs both, with `flutter analyze` and `dart analyze`, on every pull request (`.github/workflows/test.yml`).
+
 ## License
 
 This project is licensed under the MIT License. See the LICENSE file for details.
