@@ -23,7 +23,7 @@ void main() async {
     exit(1);
   }
 
-  // ── Create BlinkPay API client ─────────────────────────────────────
+  // ── Create Blink Payments API client ─────────────────────────────────────
   final blinkPayClient = BlinkPayClient(config: config);
 
   // ── Build routes ───────────────────────────────────────────────────
@@ -49,7 +49,7 @@ void main() async {
   print('  BlinkPay Proxy Server');
   print('========================================');
   print('  Listening on: http://${server.address.host}:${server.port}');
-  print('  BlinkPay API: https://${config.blinkPayApiUrl}');
+  print('  Blink Payments API: https://${config.blinkPayApiUrl}');
   print('  Redirect URI: ${config.redirectUri}');
   print('========================================');
   print('');

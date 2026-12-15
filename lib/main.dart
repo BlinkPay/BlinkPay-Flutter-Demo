@@ -149,7 +149,7 @@ class _BlinkPayDemoState extends State<BlinkPayDemo> with WidgetsBindingObserver
   
   @override
   void initState() {
-    Log.info("BlinkPayDemoState initializing...");
+    Log.info("BlinkPayDemoState initialising...");
     super.initState();
     
     _paymentManager = PaymentManager(
@@ -158,7 +158,7 @@ class _BlinkPayDemoState extends State<BlinkPayDemo> with WidgetsBindingObserver
     );
     _paymentManager.addListener(_onPaymentManagerChanged);
 
-    // Initialize DeepLinkHandler with callbacks that use PaymentManager
+    // Initialise DeepLinkHandler with callbacks that use PaymentManager
     _deepLinkHandler = DeepLinkHandler(
       onLinkReceived: _handleDeepLinkData,
       onErrorOccurred: _handleDeepLinkError,
@@ -166,7 +166,7 @@ class _BlinkPayDemoState extends State<BlinkPayDemo> with WidgetsBindingObserver
     
     WidgetsBinding.instance.addObserver(this);
     _cartModel.addListener(_onCartModelChanged);
-    Log.info("BlinkPayDemoState initialized.");
+    Log.info("BlinkPayDemoState initialised.");
   }
 
   bool _imagePrecached = false;
@@ -206,12 +206,15 @@ class _BlinkPayDemoState extends State<BlinkPayDemo> with WidgetsBindingObserver
   }
 
   /// Coming back to the foreground (for example from the banking app) is a
-  /// reason to check the payment again, never to give up on it.
+  /// reason to check the payment, never to give up on it. There is no point in
+  /// checking while the customer is away at their bank.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     Log.info("App lifecycle state changed: $state");
     if (state == AppLifecycleState.resumed) {
       _paymentManager.onAppResumed();
+    } else if (state == AppLifecycleState.paused) {
+      _paymentManager.onAppBackgrounded();
     }
   }
 
@@ -258,6 +261,10 @@ class _BlinkPayDemoState extends State<BlinkPayDemo> with WidgetsBindingObserver
         preferredBarTintColor: theme.colorScheme.surface,
         preferredControlTintColor: theme.colorScheme.onSurface,
         barCollapsingEnabled: true,
+        // Covering the app fully makes iOS report paused and resumed around
+        // it, which is how the app learns that the customer closed it.
+        modalPresentationStyle:
+            custom_tabs.ViewControllerModalPresentationStyle.fullScreen,
         dismissButtonStyle:
             custom_tabs.SafariViewControllerDismissButtonStyle.close,
       ),
@@ -272,7 +279,6 @@ class _BlinkPayDemoState extends State<BlinkPayDemo> with WidgetsBindingObserver
     try {
       Log.info('Opening the gateway for consent ${_paymentManager.consentId}');
       await _launchUrlInternal(context, redirectUrl);
-      _paymentManager.onBrowserOpened();
     } catch (e) {
       _paymentManager.onBrowserFailed(e);
     }
@@ -316,7 +322,9 @@ class _BlinkPayDemoState extends State<BlinkPayDemo> with WidgetsBindingObserver
                   PaymentStatusPanel(
                     state: _paymentManager.state,
                     message: _paymentManager.message,
+                    canCheck: _paymentManager.canCheck,
                     canCancel: _paymentManager.canCancel,
+                    onCheck: _paymentManager.checkNow,
                     onCancel: _paymentManager.cancel,
                     onDismiss: _paymentManager.dismiss,
                   ),

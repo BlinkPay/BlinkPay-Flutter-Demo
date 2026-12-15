@@ -4,12 +4,11 @@ import 'package:http/http.dart' as http;
 
 import 'config.dart';
 
-/// HTTP client for the BlinkPay API with automatic OAuth2 token management.
+/// HTTP client for the Blink Payments API with automatic OAuth2 token management.
 ///
 /// This client holds the BlinkPay client_id and client_secret server-side,
 /// acquires access tokens via the client_credentials grant, and forwards
-/// requests from the Flutter app to BlinkPay with the appropriate
-/// Bearer token attached.
+/// the order routes' requests with the appropriate Bearer token attached.
 class BlinkPayClient {
   final ServerConfig config;
   final http.Client _httpClient;

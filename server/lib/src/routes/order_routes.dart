@@ -18,6 +18,10 @@ class OrderRoutes {
     caseSensitive: false,
   );
 
+  /// How long an AutoPay consent lasts. Short, because this demo takes one
+  /// payment and forgets the consent on restart, so nothing would revoke it.
+  static const _enduringValidity = Duration(days: 28);
+
   final BlinkPayClient _client;
   final OrderStore _orders;
   final ServerConfig _config;
@@ -117,13 +121,28 @@ class OrderRoutes {
     'redirect_uri': order.gatewayRedirectUri,
   });
 
+  /// Returns only what the app needs. The full consent can hold details of the
+  /// customer and their account, which stay on the server.
   Future<Response> _getConsent(Request request, String orderId) async {
     final order = _orders.find(orderId);
     if (order?.consentId == null) return _orderNotFound();
-    return _forward(
+    final response = await _send(
       method: 'GET',
       path: '/payments/v1/${_consentPath(order!)}/${order.consentId}',
     );
+    if (response == null) return _proxyError();
+    if (response.statusCode != 200) return _relay(response);
+    final consent = _decode(response.body);
+    if (consent == null) return _proxyError();
+    // Newest first. An order has one consent and one payment, so this is the
+    // order's payment; if you reuse a consent, match on the payment ID instead.
+    final payments = consent['payments'];
+    return _json(200, {
+      'status': consent['status'],
+      'payment_id': payments is List && payments.isNotEmpty
+          ? payments.first['payment_id']
+          : null,
+    });
   }
 
   Future<Response> _revokeConsent(Request request, String orderId) async {
@@ -142,13 +161,23 @@ class OrderRoutes {
     final key = request.headers['idempotency-key'];
     if (key == null || !_uuid.hasMatch(key)) return _missingIdempotencyKey();
 
+    // The claim is never released, whatever the outcome: Blink Payments
+    // replays a retry with the same key, and paying again takes a new order.
+    if ((order!.paymentIdempotencyKey ??= key) != key) {
+      return _error(
+        409,
+        'payment_exists',
+        'This order already has a payment. Read its status instead.',
+      );
+    }
+
     // A single consent already fixes the amount and PCR; an enduring consent
     // only caps them, so each payment states its own.
     return _forward(
       method: 'POST',
       path: '/payments/v1/payments',
       body: {
-        'consent_id': order!.consentId,
+        'consent_id': order.consentId,
         if (order.consentType == 'enduring') ...{
           'amount': order.amount,
           'pcr': order.pcr,
@@ -171,11 +200,16 @@ class OrderRoutes {
       path: '/payments/v1/payments/$paymentId',
     );
     if (response == null) return _proxyError();
-    if (response.statusCode == 200 &&
-        _decode(response.body)?['detail']?['consent_id'] != order!.consentId) {
+    if (response.statusCode != 200) return _relay(response);
+    final payment = _decode(response.body);
+    if (payment == null) return _proxyError();
+    if (payment['detail']?['consent_id'] != order!.consentId) {
       return _paymentNotFound();
     }
-    return _relay(response);
+    return _json(200, {
+      'payment_id': payment['payment_id'],
+      'status': payment['status'],
+    });
   }
 
   Map<String, dynamic> _consentRequest(Order order, String type) {
@@ -187,10 +221,12 @@ class OrderRoutes {
     }
     // AutoPay: the customer authorises up to this order's total per payment
     // and per fortnight, and the first payment is taken straight away.
+    final from = _now().toUtc();
     return {
       'flow': flow,
       'period': 'fortnightly',
-      'from_timestamp': _now().toUtc().toIso8601String(),
+      'from_timestamp': from.toIso8601String(),
+      'expiry_timestamp': from.add(_enduringValidity).toIso8601String(),
       'maximum_amount_period': order.amount,
       'maximum_amount_payment': order.amount,
     };

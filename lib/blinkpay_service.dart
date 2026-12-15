@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show HttpDate, HttpException;
+import 'dart:io' show HttpDate, HttpException, IOException;
 
 import 'package:http/http.dart' as http;
 
@@ -19,7 +19,15 @@ class BlinkPayApiException implements Exception {
   final String? code;
   final String? message;
 
-  BlinkPayApiException(this.statusCode, {this.code, this.message});
+  /// How long the response asked us to wait before trying again.
+  final Duration? retryAfter;
+
+  BlinkPayApiException(
+    this.statusCode, {
+    this.code,
+    this.message,
+    this.retryAfter,
+  });
 
   factory BlinkPayApiException.fromResponse(http.Response response) {
     Map<String, dynamic>? body;
@@ -29,10 +37,13 @@ class BlinkPayApiException implements Exception {
     } on FormatException {
       body = null;
     }
+    final code = body?['code'];
+    final message = body?['message'];
     return BlinkPayApiException(
       response.statusCode,
-      code: body?['code'] as String?,
-      message: body?['message'] as String?,
+      code: code is String ? code : null,
+      message: message is String ? message : null,
+      retryAfter: _parseRetryAfter(response.headers['retry-after']),
     );
   }
 
@@ -53,18 +64,20 @@ class BlinkPayNetworkException implements Exception {
 /// Talks to this demo's backend, which holds the Blink Payments credentials
 /// and decides amounts and PCR. The app never sees a Blink Payments secret.
 ///
-/// Retry policy: at most [maxRetries] retries. 5xx responses and network
-/// failures back off exponentially (0.5 s, then 1 s); a 429 waits for its
-/// `Retry-After`. Any other 4xx is never retried, because sending the same
+/// Retry policy: at most [maxRetries] retries. 429 and 5xx responses and
+/// network failures back off exponentially (0.5 s, then 1 s), or for as long
+/// as the response's `Retry-After` if that is longer. Any other 4xx is never retried, because sending the same
 /// request again cannot fix it. A POST is only retried when it carries an
 /// idempotency key, so a retry can never create a second consent or payment.
 class BlinkPayService {
-  static const Duration apiTimeout = Duration(seconds: 30);
+  /// Longer than the backend's own timeouts (10 s for a token plus 30 s for
+  /// the API call), so that its answer arrives before the app gives up.
+  static const Duration apiTimeout = Duration(seconds: 45);
   static const int maxRetries = 2;
   static const Duration initialBackoff = Duration(milliseconds: 500);
 
-  /// A 429 asking us to wait longer than this is reported rather than waited
-  /// out with the customer watching a spinner.
+  /// A `Retry-After` longer than this is reported rather than waited out with
+  /// the customer watching a spinner.
   static const Duration maxRetryAfter = Duration(seconds: 10);
 
   final http.Client _client;
@@ -111,7 +124,8 @@ class BlinkPayService {
     );
   }
 
-  /// Reads the order's consent, including its embedded `payments`.
+  /// Reads the consent's `status` and, once a payment was made with it, the
+  /// `payment_id`.
   Future<Map<String, dynamic>> getConsent(String orderId) =>
       _send('GET', '/orders/$orderId/consent');
 
@@ -184,12 +198,15 @@ class BlinkPayService {
       http.Response? response;
       Object? noResponse;
       try {
-        response = await http.Response.fromStream(
-          await _client.send(request).timeout(apiTimeout),
-        );
+        response = await _client
+            .send(request)
+            .then(http.Response.fromStream)
+            .timeout(apiTimeout);
       } on TimeoutException catch (e) {
         noResponse = e;
       } on http.ClientException catch (e) {
+        noResponse = e;
+      } on IOException catch (e) {
         noResponse = e;
       }
       if (response == null) {
@@ -204,7 +221,7 @@ class BlinkPayService {
 
       if (response.statusCode >= 200 && response.statusCode < 300) {
         if (response.body.isEmpty) return const {};
-        return jsonDecode(response.body) as Map<String, dynamic>;
+        return _decodeObject(response);
       }
 
       final error = BlinkPayApiException.fromResponse(response);
@@ -212,7 +229,7 @@ class BlinkPayService {
         '$method $path: ${response.statusCode} ${error.code}, '
         'attempt ${attempt + 1}',
       );
-      final delay = canRetry ? _retryDelay(response, attempt) : null;
+      final delay = canRetry ? _retryDelay(error, attempt) : null;
       if (delay == null) throw error;
       await _sleep(delay);
     }
@@ -220,26 +237,38 @@ class BlinkPayService {
 
   Duration _backoff(int attempt) => initialBackoff * (1 << attempt);
 
-  /// How long to wait before retrying [response], or null to give up.
-  Duration? _retryDelay(http.Response response, int attempt) {
-    if (response.statusCode == 429) {
-      final retryAfter = _parseRetryAfter(response.headers['retry-after']);
-      if (retryAfter == null) return _backoff(attempt);
-      return retryAfter > maxRetryAfter ? null : retryAfter;
+  Map<String, dynamic> _decodeObject(http.Response response) {
+    try {
+      final decoded = jsonDecode(response.body);
+      if (decoded is Map<String, dynamic>) return decoded;
+    } on FormatException {
+      // Reported below.
     }
-    return response.statusCode >= 500 ? _backoff(attempt) : null;
+    throw BlinkPayApiException(
+      response.statusCode,
+      message: 'Response is not a JSON object',
+    );
   }
 
-  /// `Retry-After` is either whole seconds or an HTTP date.
-  Duration? _parseRetryAfter(String? value) {
-    if (value == null) return null;
-    final seconds = int.tryParse(value.trim());
-    if (seconds != null) return Duration(seconds: seconds < 0 ? 0 : seconds);
-    try {
-      final wait = HttpDate.parse(value).difference(DateTime.now());
-      return wait.isNegative ? Duration.zero : wait;
-    } on HttpException {
-      return null;
-    }
+  /// How long to wait before retrying after [error], or null to give up.
+  Duration? _retryDelay(BlinkPayApiException error, int attempt) {
+    if (error.statusCode != 429 && error.statusCode < 500) return null;
+    final backoff = _backoff(attempt);
+    final retryAfter = error.retryAfter;
+    if (retryAfter == null || retryAfter < backoff) return backoff;
+    return retryAfter > maxRetryAfter ? null : retryAfter;
+  }
+}
+
+/// `Retry-After` is either whole seconds or an HTTP date.
+Duration? _parseRetryAfter(String? value) {
+  if (value == null) return null;
+  final seconds = int.tryParse(value.trim());
+  if (seconds != null) return Duration(seconds: seconds < 0 ? 0 : seconds);
+  try {
+    final wait = HttpDate.parse(value).difference(DateTime.now());
+    return wait.isNegative ? Duration.zero : wait;
+  } on HttpException {
+    return null;
   }
 }

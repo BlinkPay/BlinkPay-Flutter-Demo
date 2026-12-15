@@ -14,7 +14,8 @@ enum PaymentState {
   idle,
   starting,
 
-  /// The customer is at the gateway or their bank; checking the consent.
+  /// Waiting for the customer to approve the consent at the gateway or their
+  /// bank. It is checked only once they are back in the app.
   awaitingAuthorisation,
 
   /// A payment exists; checking it until the bank settles it.
@@ -34,31 +35,20 @@ enum PaymentState {
   unresolved,
 }
 
-/// How often and how long the app checks. The defaults follow the Blink
-/// Payments docs: a consent no more than every 2-3 s, a payment every 30-60 s.
+/// How often and how long the app checks, from the Blink Payments docs: not
+/// while the customer is at their bank, then every second once they are back,
+/// for a minute or two at most.
 class PaymentTimings {
-  final Duration consentPollInterval;
+  final Duration pollInterval;
 
-  /// The Gateway's session cutoff: how long the customer has to choose a
-  /// bank, counted from consent creation.
-  final Duration gatewayWaitLimit;
-
-  /// How long to keep checking once the customer has reached their bank.
-  /// The bank's own window (4-10 minutes, per bank and flow) starts then, so
-  /// this runs after the gateway time rather than inside it.
-  final Duration bankWaitLimit;
-  final Duration paymentPollInterval;
-
-  /// Settlement can take hours. The app watches for this long, then leaves
-  /// the outcome to the backend.
-  final Duration paymentWaitLimit;
+  /// How long to keep checking each time the customer comes back, and again
+  /// once a payment exists. After that the state is [PaymentState.unresolved]
+  /// and the outcome is left to the backend, or to the next return.
+  final Duration checkWindow;
 
   const PaymentTimings({
-    this.consentPollInterval = const Duration(seconds: 3),
-    this.gatewayWaitLimit = const Duration(minutes: 15),
-    this.bankWaitLimit = const Duration(minutes: 10),
-    this.paymentPollInterval = const Duration(seconds: 30),
-    this.paymentWaitLimit = const Duration(minutes: 2),
+    this.pollInterval = const Duration(seconds: 1),
+    this.checkWindow = const Duration(minutes: 2),
   });
 }
 
@@ -66,25 +56,31 @@ class _Flow {
   final String orderId;
   final String consentId;
   final String total;
-  DateTime consentDeadline;
-  bool reachedBank = false;
+  final ConsentType type;
 
   /// One key per payment attempt, reused on every retry of the create call,
-  /// including retries from later polling cycles and app resumes.
+  /// including retries after the customer comes back to the app later.
   final String paymentIdempotencyKey;
 
+  /// When the current check window ends.
+  DateTime deadline;
+  bool approved = false;
   String? paymentId;
-  DateTime? paymentDeadline;
-  DateTime? nextPaymentCheck;
+
+  /// A payment may exist from the first create request on, even if no answer
+  /// to it arrived.
+  bool paymentRequested = false;
+  bool requestedThisWindow = false;
   bool cancelRequested = false;
-  bool creatingPayment = false;
+  bool cancelRefused = false;
 
   _Flow({
     required this.orderId,
     required this.consentId,
     required this.total,
-    required this.consentDeadline,
+    required this.type,
     required this.paymentIdempotencyKey,
+    required this.deadline,
   });
 }
 
@@ -110,6 +106,7 @@ class PaymentManager extends ChangeNotifier {
   /// flow stops at its next step.
   int _generation = 0;
   int? _trackingGeneration;
+  bool _inBackground = false;
 
   PaymentManager({
     required BlinkPayService blinkPayService,
@@ -136,17 +133,27 @@ class PaymentManager extends ChangeNotifier {
       _state == PaymentState.awaitingAuthorisation ||
       _state == PaymentState.paymentProcessing;
 
-  /// The customer can cancel only before the app starts creating a payment.
-  bool get canCancel =>
-      _state == PaymentState.awaitingAuthorisation &&
-      _flow?.paymentId == null &&
-      _flow?.cancelRequested == false &&
-      _flow?.creatingPayment == false;
+  /// The customer can cancel only before the app asks for a payment: after
+  /// that a payment may exist, and revoking the consent would not undo it.
+  bool get canCancel {
+    final flow = _flow;
+    return flow != null &&
+        flow.paymentId == null &&
+        !flow.paymentRequested &&
+        !flow.cancelRequested &&
+        !flow.cancelRefused;
+  }
+
+  /// There is a payment without a final outcome and nothing is checking it.
+  bool get canCheck => _flow != null && _trackingGeneration != _generation;
 
   /// Creates an order and consent, and returns the URL to open in the in-app
   /// browser, or null if it could not be created.
+  ///
+  /// Does nothing while an earlier payment has no final outcome, because that
+  /// one may still complete and the customer would pay twice.
   Future<String?> start(ConsentType type) async {
-    if (isBusy) return null;
+    if (isBusy || _flow != null) return null;
     final generation = ++_generation;
     _flow = null;
     _setState(PaymentState.starting, null);
@@ -164,8 +171,9 @@ class PaymentManager extends ChangeNotifier {
         orderId: order.orderId,
         consentId: consent.consentId,
         total: order.total,
-        consentDeadline: _now().add(timings.gatewayWaitLimit),
+        type: type,
         paymentIdempotencyKey: _newIdempotencyKey(),
+        deadline: _now(),
       );
       Log.info(
         'Consent ${consent.consentId} created for order ${order.orderId}',
@@ -180,9 +188,6 @@ class PaymentManager extends ChangeNotifier {
       return null;
     }
   }
-
-  /// Call once the in-app browser is open. Starts checking the consent.
-  void onBrowserOpened() => _ensureTracking();
 
   /// The in-app browser could not be opened, so the customer never saw the
   /// consent. Nobody can approve it, and it expires on its own.
@@ -202,11 +207,32 @@ class PaymentManager extends ChangeNotifier {
       Log.info('Ignoring return for another consent: $consentId');
       return;
     }
-    _resumeChecking();
+    checkNow();
   }
 
   /// The app came back to the foreground, perhaps from the banking app.
-  void onAppResumed() => _resumeChecking();
+  void onAppResumed() => checkNow();
+
+  /// The app went to the background, usually because the customer went to
+  /// their bank. Checking stops until they come back.
+  void onAppBackgrounded() => _inBackground = true;
+
+  /// Checks the payment for another [PaymentTimings.checkWindow]. Also offered
+  /// as a button, because closing the in-app browser does not always tell the
+  /// app that the customer is back.
+  void checkNow() {
+    final flow = _flow;
+    if (flow == null) return;
+    _inBackground = false;
+    flow.deadline = _now().add(timings.checkWindow);
+    flow.requestedThisWindow = false;
+    if (_state == PaymentState.unresolved) {
+      flow.paymentId == null
+          ? _setState(PaymentState.awaitingAuthorisation, _awaitingMessage)
+          : _setState(PaymentState.paymentProcessing, _processingMessage);
+    }
+    _ensureTracking();
+  }
 
   /// The customer asked to cancel before approving. Revokes the consent so it
   /// cannot be approved later. If a payment already exists, keeps tracking it.
@@ -230,45 +256,41 @@ class PaymentManager extends ChangeNotifier {
       return;
     }
     flow.cancelRequested = false;
-    if (result == null) {
-      _setState(
-        PaymentState.awaitingAuthorisation,
-        "We couldn't cancel the payment. If you don't want to pay, don't "
-        'approve it with your bank.',
-      );
-    }
-    notifyListeners();
-    _ensureTracking();
+    flow.cancelRefused = result == RevokeResult.outcomeExists;
+    _setState(
+      PaymentState.awaitingAuthorisation,
+      flow.cancelRefused
+          ? 'This payment can no longer be cancelled. Checking its status.'
+          : "We couldn't cancel the payment. If you don't want to pay, don't "
+                'approve it with your bank.',
+    );
+    checkNow();
   }
 
-  /// Clears a finished, cancelled or unresolved flow.
+  /// Clears a finished or cancelled payment. One without a final outcome stays
+  /// on screen, so that the customer cannot pay for the same cart again.
   void dismiss() {
-    if (isBusy) return;
+    if (isBusy || _flow != null) return;
     _endFlow(PaymentState.idle, null);
   }
 
-  void _resumeChecking() {
-    final flow = _flow;
-    if (flow == null) return;
-    if (_state == PaymentState.unresolved) {
-      _setState(
-        flow.paymentId == null
-            ? PaymentState.awaitingAuthorisation
-            : PaymentState.paymentProcessing,
-        flow.paymentId == null ? _awaitingMessage : _processingMessage,
-      );
-    }
-    if (isBusy) _ensureTracking();
+  @override
+  void dispose() {
+    _generation++;
+    _flow = null;
+    super.dispose();
   }
 
   Future<void> _ensureTracking() async {
     if (_flow == null || _trackingGeneration == _generation) return;
     final generation = _generation;
     _trackingGeneration = generation;
+    notifyListeners();
     try {
       await _track(generation);
     } finally {
       if (_trackingGeneration == generation) _trackingGeneration = null;
+      if (!_isStale(generation)) notifyListeners();
     }
   }
 
@@ -278,7 +300,7 @@ class PaymentManager extends ChangeNotifier {
     final flow = _flow!;
 
     while (flow.paymentId == null) {
-      final (:body, :unreadable) = await _read(
+      final (:body, :unreadable, :retryAfter) = await _read(
         () => _service.getConsent(flow.orderId),
       );
       if (_isStale(generation)) return;
@@ -288,54 +310,45 @@ class PaymentManager extends ChangeNotifier {
 
       final status = body?['status'] as String?;
       if (ConsentStatus.isFailed(status)) {
+        final cancelled =
+            flow.cancelRequested && status == ConsentStatus.revoked;
         return _endFlow(
-          PaymentState.failed,
+          cancelled ? PaymentState.cancelled : PaymentState.failed,
           PaymentErrorHelper.forConsentStatus(status),
         );
-      }
-      if (status == ConsentStatus.awaitingAuthorisation && !flow.reachedBank) {
-        flow.reachedBank = true;
-        final bankDeadline = _now().add(timings.bankWaitLimit);
-        if (bankDeadline.isAfter(flow.consentDeadline)) {
-          flow.consentDeadline = bankDeadline;
-        }
       }
       if (!flow.cancelRequested &&
           (status == ConsentStatus.authorised ||
               status == ConsentStatus.consumed)) {
-        // A payment from an earlier attempt shows up here: a single consent
+        flow.approved = true;
+        // A payment from an earlier request shows up here: a single consent
         // is Consumed by it, but an enduring one stays Authorised.
-        flow.paymentId = _firstPaymentId(body!);
-        if (flow.paymentId == null) await _createPayment(flow);
+        flow.paymentId = body!['payment_id'] as String?;
+        if (flow.paymentId == null && !flow.requestedThisWindow) {
+          await _createPayment(flow);
+          if (_isStale(generation)) return;
+        }
+        if (flow.paymentId != null) break;
       }
-      if (_isStale(generation)) return;
-      if (flow.paymentId != null) break;
 
-      if (!_now().isBefore(flow.consentDeadline)) {
-        return _setState(
-          PaymentState.unresolved,
-          "We haven't heard back from your bank yet. If you still approve "
-          'the payment, come back to this app to finish it.',
-        );
+      if (!await _waitForNextCheck(
+        flow,
+        generation,
+        retryAfter,
+        flow.approved ? _unconfirmedMessage : _noAnswerMessage,
+      )) {
+        return;
       }
-      await _sleep(timings.consentPollInterval);
-      if (_isStale(generation)) return;
     }
 
     _setState(PaymentState.paymentProcessing, _processingMessage);
-    flow.paymentDeadline ??= _now().add(timings.paymentWaitLimit);
-    flow.nextPaymentCheck ??= _now().add(timings.paymentPollInterval);
+    flow.deadline = _now().add(timings.checkWindow);
 
-    while (true) {
-      final wait = flow.nextPaymentCheck!.difference(_now());
-      if (wait > Duration.zero) await _sleep(wait);
-      if (_isStale(generation)) return;
-
-      final (:body, :unreadable) = await _read(
+    while (!_inBackground) {
+      final (:body, :unreadable, :retryAfter) = await _read(
         () => _service.getPayment(flow.orderId, flow.paymentId!),
       );
       if (_isStale(generation)) return;
-      flow.nextPaymentCheck = _now().add(timings.paymentPollInterval);
       if (unreadable) {
         return _setState(PaymentState.unresolved, _unreadableMessage);
       }
@@ -351,21 +364,45 @@ class PaymentManager extends ChangeNotifier {
       if (status == PaymentStatus.rejected) {
         return _endFlow(PaymentState.failed, PaymentErrorHelper.bankDeclined);
       }
-      if (!_now().isBefore(flow.paymentDeadline!)) {
-        return _setState(
-          PaymentState.unresolved,
-          'Your bank is still processing the payment. You do not need to '
-          'pay again: the merchant will confirm it once it completes.',
-        );
+      if (!await _waitForNextCheck(
+        flow,
+        generation,
+        retryAfter,
+        _stillProcessingMessage,
+      )) {
+        return;
       }
     }
   }
 
+  /// Waits until the next check is due. Returns false if checking must stop:
+  /// the window is over (shown as unresolved, with [unresolvedMessage]), the
+  /// flow has ended or the app is in the background.
+  Future<bool> _waitForNextCheck(
+    _Flow flow,
+    int generation,
+    Duration? retryAfter,
+    String unresolvedMessage,
+  ) async {
+    final wait = retryAfter != null && retryAfter > timings.pollInterval
+        ? retryAfter
+        : timings.pollInterval;
+    if (_now().add(wait).isAfter(flow.deadline)) {
+      _setState(PaymentState.unresolved, unresolvedMessage);
+      return false;
+    }
+    await _sleep(wait);
+    return !_isStale(generation) && !_inBackground;
+  }
+
   /// Creates the payment, reusing the flow's idempotency key. Leaves
-  /// [_Flow.paymentId] null when the outcome is not known yet, so the next
-  /// check tries again with the same key.
+  /// [_Flow.paymentId] null when the outcome is not known yet. The consent
+  /// checks then look for the payment, and the request is sent again, with the
+  /// same key, only in the next check window: the service has already retried
+  /// it, so more attempts now would only add load.
   Future<void> _createPayment(_Flow flow) async {
-    flow.creatingPayment = true;
+    flow.paymentRequested = true;
+    flow.requestedThisWindow = true;
     notifyListeners();
     try {
       flow.paymentId = await _service.createPayment(
@@ -374,12 +411,12 @@ class PaymentManager extends ChangeNotifier {
       );
       Log.info('Payment ${flow.paymentId} created');
     } on BlinkPayNetworkException catch (e) {
-      Log.info('Payment create outcome unknown, will retry: $e');
+      Log.info('Payment create outcome unknown, will re-check: $e');
     } on BlinkPayApiException catch (e) {
       // 2xx without an ID, 409 (an earlier request with this key, or on this
       // consent, made or is making the payment) and BP002 (the consent is used
-      // up, maybe by that payment) all mean a payment may exist: the consent's
-      // payments will show it.
+      // up, maybe by that payment) all mean a payment may exist: the consent
+      // will show it.
       if (e.statusCode < 400 ||
           e.statusCode == 409 ||
           e.statusCode == 429 ||
@@ -389,50 +426,49 @@ class PaymentManager extends ChangeNotifier {
         return;
       }
       Log.error('Payment create rejected', e);
+      if (flow != _flow) return;
       _endFlow(PaymentState.failed, PaymentErrorHelper.forError(e));
-    } finally {
-      flow.creatingPayment = false;
-      if (flow == _flow) notifyListeners();
     }
   }
 
-  /// The payment made with this order's consent. Every order gets its own
-  /// consent here, so its payments are this order's. An app that reuses an
-  /// enduring consent across purchases must match on the payment ID instead.
-  ///
-  /// A refused request can leave a `Rejected` row ahead of the real payment
-  /// (the list is newest first), so a payment that is not rejected wins.
-  String? _firstPaymentId(Map<String, dynamic> consent) {
-    final payments = consent['payments'];
-    if (payments is! List || payments.isEmpty) return null;
-    final rows = payments.cast<Map<String, dynamic>>();
-    final chosen = rows.firstWhere(
-      (p) => p['status'] != PaymentStatus.rejected,
-      orElse: () => rows.first,
-    );
-    return chosen['payment_id'] as String?;
-  }
-
-  /// Reads a status. [body] is null after a transient failure (try again
-  /// later); [unreadable] means the backend cannot answer for this order.
-  Future<({Map<String, dynamic>? body, bool unreadable})> _read(
-    Future<Map<String, dynamic>> Function() read,
-  ) async {
+  /// Reads a status. [body] is null after a transient failure (try again, but
+  /// not before [retryAfter]); [unreadable] means the backend cannot answer for
+  /// this order.
+  Future<({Map<String, dynamic>? body, bool unreadable, Duration? retryAfter})>
+  _read(Future<Map<String, dynamic>> Function() read) async {
     try {
-      return (body: await read(), unreadable: false);
+      return (body: await read(), unreadable: false, retryAfter: null);
     } on BlinkPayApiException catch (e) {
       Log.info('Status read failed: $e');
-      final transient = e.statusCode == 429 || e.statusCode >= 500;
-      return (body: null, unreadable: !transient);
+      final transient =
+          e.statusCode < 400 || e.statusCode == 429 || e.statusCode >= 500;
+      return (body: null, unreadable: !transient, retryAfter: e.retryAfter);
     } on BlinkPayNetworkException catch (e) {
       Log.info('Status read failed: $e');
-      return (body: null, unreadable: false);
+      return (body: null, unreadable: false, retryAfter: null);
     }
   }
 
-  String get _awaitingMessage =>
-      'Approve the payment of \$${_flow?.total} with your bank. You can '
-      'switch to your banking app and come back here.';
+  String get _awaitingMessage {
+    final total = _flow?.total;
+    final ask = _flow?.type == ConsentType.enduring
+        ? 'Approve AutoPay with your bank: up to \$$total each fortnight, '
+              'starting with a payment of \$$total now.'
+        : 'Approve the payment of \$$total with your bank.';
+    return '$ask You can switch to your banking app and come back here.';
+  }
+
+  static const String _noAnswerMessage =
+      "We haven't heard back from your bank yet. If you have approved the "
+      'payment, check again in a moment.';
+
+  static const String _unconfirmedMessage =
+      "Your bank has approved the payment, but we couldn't confirm it yet. "
+      'Please check again before paying another way.';
+
+  static const String _stillProcessingMessage =
+      'Your bank is still processing the payment. You do not need to pay '
+      'again: the merchant will confirm it once it completes.';
 
   static const String _processingMessage =
       'Payment submitted. Waiting for your bank to confirm it.';

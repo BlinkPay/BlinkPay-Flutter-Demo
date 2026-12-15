@@ -1,6 +1,6 @@
 /// Environment configuration loaded via `--dart-define` at build time.
 ///
-/// No secrets are stored in this file or in the app binary. BlinkPay API
+/// No secrets are stored in this file or in the app binary. Blink Payments API
 /// credentials live on the backend proxy server (see `server/`).
 ///
 /// Usage:

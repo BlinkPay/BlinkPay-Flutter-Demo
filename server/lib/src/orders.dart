@@ -1,4 +1,6 @@
 import 'package:http/http.dart' as http;
+import 'package:uuid/data.dart';
+import 'package:uuid/rng.dart';
 import 'package:uuid/uuid.dart';
 
 import 'config.dart';
@@ -25,6 +27,9 @@ class Order {
   String? consentId;
   String? gatewayRedirectUri;
 
+  /// The only key a payment may be created with: one payment per order.
+  String? paymentIdempotencyKey;
+
   Order({
     required this.id,
     required this.reference,
@@ -49,9 +54,13 @@ class Order {
 ///
 /// DEMO ONLY: orders are lost on restart. A real backend keeps orders, consent
 /// IDs and payment IDs in its database so it can finish tracking a payment
-/// after the app has gone away.
+/// after the app has gone away. This one also grows without limit.
 class OrderStore {
   static const int maxQuantity = 99;
+
+  /// With the demo's shared API key, an order's ID is all that keeps it apart
+  /// from other customers' orders, so it must not be guessable.
+  static const _orderIds = Uuid(goptions: GlobalOptions(CryptoRNG()));
 
   final int unitPriceCents;
   final Map<String, Order> _orders = {};
@@ -63,7 +72,7 @@ class OrderStore {
     if (quantity is! int || quantity < 1 || quantity > maxQuantity) {
       return null;
     }
-    final id = const Uuid().v4();
+    final id = _orderIds.v4();
     final order = Order(
       id: id,
       reference: 'ORD-${id.substring(0, 8)}',

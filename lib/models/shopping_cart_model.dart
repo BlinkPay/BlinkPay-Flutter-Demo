@@ -1,9 +1,11 @@
-import 'dart:math';
 import 'package:flutter/material.dart';
 import '../env.dart'; // Corrected import path for env.dart
 
 /// Manages the state and logic for the shopping cart.
 class ShoppingCartModel extends ChangeNotifier {
+  /// The most the backend accepts in one order (`OrderStore.maxQuantity`).
+  static const int maxQuantity = 99;
+
   int _quantity = 1;
   bool _imageLoaded = false;
   final double _unitPrice = double.tryParse(Environment.unitPrice) ?? 1.00;
@@ -36,11 +38,10 @@ class ShoppingCartModel extends ChangeNotifier {
     return _unitPrice * _quantity;
   }
 
-  /// Changes the quantity, ensuring a minimum of 1
+  /// Changes the quantity, keeping it from 1 to [maxQuantity]
   void changeQuantity(int change) {
     int currentVal = int.tryParse(_quantityController.text) ?? _quantity;
-    int newValue = max(1, currentVal + change); // Ensure quantity is at least 1
-    _quantity = newValue;
+    _quantity = (currentVal + change).clamp(1, maxQuantity);
     _quantityController.text = _quantity.toString();
     // Move cursor to end after setting text programmatically
     _quantityController.selection = TextSelection.fromPosition(
@@ -51,7 +52,7 @@ class ShoppingCartModel extends ChangeNotifier {
   /// Updates quantity based on text field input
   void updateQuantityFromTextField() {
     int? parsedValue = int.tryParse(_quantityController.text);
-    if (parsedValue != null && parsedValue >= 1) {
+    if (parsedValue != null && parsedValue >= 1 && parsedValue <= maxQuantity) {
       if (_quantity != parsedValue) {
         _quantity = parsedValue;
         notifyListeners();

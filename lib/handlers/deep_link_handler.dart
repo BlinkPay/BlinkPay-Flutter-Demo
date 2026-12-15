@@ -13,7 +13,7 @@ class DeepLinkHandler {
       onLinkReceived;
   final Function(String error) onErrorOccurred;
 
-  /// Initializes the handler and starts listening for links.
+  /// Initialises the handler and starts listening for links.
   DeepLinkHandler({
     required this.onLinkReceived,
     required this.onErrorOccurred,
@@ -21,9 +21,9 @@ class DeepLinkHandler {
     _initListener();
   }
 
-  /// Initializes the deep link listener stream.
+  /// Initialises the deep link listener stream.
   void _initListener() {
-    Log.info('Initializing deep link listener...');
+    Log.info('Initialising deep link listener...');
     _linkSub = _appLinks.uriLinkStream.listen(
       (Uri? uri) {
         if (uri == null) {

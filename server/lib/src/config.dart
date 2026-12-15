@@ -52,9 +52,9 @@ class ServerConfig {
         'Copy server/.env.example to server/.env and fill in the values.',
       );
     }
-    if (Money.tryParseCents(unitPrice) == null) {
+    if ((Money.tryParseCents(unitPrice) ?? 0) == 0) {
       throw StateError(
-        'UNIT_PRICE must be an amount like 1.00, got "$unitPrice"',
+        'UNIT_PRICE must be an amount above zero like 1.00, got "$unitPrice"',
       );
     }
   }
