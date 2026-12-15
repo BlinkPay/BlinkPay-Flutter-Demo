@@ -9,7 +9,9 @@ void main() {
     WidgetTester tester, {
     required PaymentState state,
     String? message = 'message',
+    bool canCheck = false,
     bool canCancel = false,
+    VoidCallback? onCheck,
     VoidCallback? onCancel,
     VoidCallback? onDismiss,
   }) => tester.pumpWidget(
@@ -18,7 +20,9 @@ void main() {
         body: PaymentStatusPanel(
           state: state,
           message: message,
+          canCheck: canCheck,
           canCancel: canCancel,
+          onCheck: onCheck ?? () {},
           onCancel: onCancel ?? () {},
           onDismiss: onDismiss ?? () {},
         ),
@@ -47,22 +51,31 @@ void main() {
     expect(cancelled, isTrue);
   });
 
-  testWidgets('an unresolved payment is acknowledged, not retried', (
+  testWidgets('an unresolved payment offers Check again, never OK', (
     tester,
   ) async {
-    var dismissed = false;
+    var checked = false;
     await pumpPanel(
       tester,
       state: PaymentState.unresolved,
-      message: 'Your bank is still processing the payment.',
+      canCheck: true,
+      onCheck: () => checked = true,
+    );
+
+    expect(find.text('OK'), findsNothing);
+    await tester.tap(find.text('Check again'));
+    expect(checked, isTrue);
+  });
+
+  testWidgets('a finished payment can be dismissed', (tester) async {
+    var dismissed = false;
+    await pumpPanel(
+      tester,
+      state: PaymentState.succeeded,
       onDismiss: () => dismissed = true,
     );
 
-    expect(
-      find.text('Your bank is still processing the payment.'),
-      findsOneWidget,
-    );
-    expect(find.text('Cancel payment'), findsNothing);
+    expect(find.text('Check again'), findsNothing);
     await tester.tap(find.text('OK'));
     expect(dismissed, isTrue);
   });

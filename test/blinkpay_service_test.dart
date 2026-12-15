@@ -90,17 +90,19 @@ void main() {
       ]);
     });
 
-    test('429 waits for Retry-After seconds', () async {
-      responses = [
-        () => _error(429, 'rate_limited', headers: {'retry-after': '2'}),
-        () => _json(200, {'status': 'Authorised'}),
-      ];
+    for (final (status, code) in [(429, 'rate_limited'), (503, 'BP602')]) {
+      test('$status waits for Retry-After seconds', () async {
+        responses = [
+          () => _error(status, code, headers: {'retry-after': '2'}),
+          () => _json(200, {'status': 'Authorised'}),
+        ];
 
-      final consent = await service().getConsent('o1');
+        final consent = await service().getConsent('o1');
 
-      expect(consent['status'], 'Authorised');
-      expect(sleeps, [const Duration(seconds: 2)]);
-    });
+        expect(consent['status'], 'Authorised');
+        expect(sleeps, [const Duration(seconds: 2)]);
+      });
+    }
 
     test('429 waits for a Retry-After HTTP date', () async {
       final at = DateTime.now().add(const Duration(seconds: 5));
@@ -139,11 +141,13 @@ void main() {
         await expectLater(
           service().getConsent('o1'),
           throwsA(
-            isA<BlinkPayApiException>().having(
-              (e) => e.statusCode,
-              'status',
-              429,
-            ),
+            isA<BlinkPayApiException>()
+                .having((e) => e.statusCode, 'status', 429)
+                .having(
+                  (e) => e.retryAfter,
+                  'retryAfter',
+                  const Duration(seconds: 60),
+                ),
           ),
         );
         expect(requests, hasLength(1));
@@ -166,6 +170,17 @@ void main() {
         expect(sleeps, isEmpty);
       });
     }
+
+    test('a 2xx that is not a JSON object is an API error', () async {
+      for (final body in ['<html>', '[]']) {
+        responses = [() => http.Response(body, 200)];
+
+        await expectLater(
+          service().getConsent('o1'),
+          throwsA(isA<BlinkPayApiException>()),
+        );
+      }
+    });
 
     test('network failures are retried and then reported as unknown', () async {
       final client = MockClient((request) async {

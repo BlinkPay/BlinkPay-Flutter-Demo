@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:blinkpay_proxy_server/src/blinkpay_client.dart';
 import 'package:blinkpay_proxy_server/src/config.dart';
+import 'package:blinkpay_proxy_server/src/middleware/auth_middleware.dart';
 import 'package:blinkpay_proxy_server/src/orders.dart';
 import 'package:blinkpay_proxy_server/src/routes/order_routes.dart';
 import 'package:http/http.dart' as http;
@@ -188,6 +189,37 @@ void main() {
       });
       expect(sent['period'], 'fortnightly');
       expect(sent['from_timestamp'], '2026-10-07T02:00:00.000Z');
+      expect(sent['expiry_timestamp'], '2026-11-04T02:00:00.000Z');
+    });
+
+    test('the app sees only the status and the newest payment ID', () async {
+      final orderId = await createOrder(1);
+      await call(
+        'POST',
+        '/orders/$orderId/consent',
+        key: _key1,
+        body: {'type': 'single'},
+      );
+      var payments = <Map<String, String>>[];
+      blinkPay.respond = (_) => http.Response(
+        jsonEncode({
+          'consent_id': 'c1',
+          'status': 'Authorised',
+          'account': '12-3456-7890123-00',
+          'payments': payments,
+        }),
+        200,
+      );
+
+      final (_, before) = await call('GET', '/orders/$orderId/consent');
+      payments = [
+        {'payment_id': 'newest'},
+        {'payment_id': 'older'},
+      ];
+      final (_, after) = await call('GET', '/orders/$orderId/consent');
+
+      expect(before, {'status': 'Authorised', 'payment_id': null});
+      expect(after, {'status': 'Authorised', 'payment_id': 'newest'});
     });
 
     test('needs a UUID idempotency key', () async {
@@ -365,6 +397,32 @@ void main() {
       expect(sent['pcr']['particulars'], 'Lollipops');
     });
 
+    test('an order takes one payment: another key is refused', () async {
+      final orderId = await orderWithConsent('enduring');
+      blinkPay.respond = (_) => http.Response('', 503);
+      await call('POST', '/orders/$orderId/payments', key: _key1);
+      blinkPay.respond = null;
+
+      final (other, json) = await call(
+        'POST',
+        '/orders/$orderId/payments',
+        key: _key2,
+      );
+      final (retry, _) = await call(
+        'POST',
+        '/orders/$orderId/payments',
+        key: _key1,
+      );
+
+      expect(other, 409);
+      expect(json['code'], 'payment_exists');
+      expect(retry, 201);
+      expect(blinkPay.calls.map((c) => c.headers['idempotency-key']), [
+        _key1,
+        _key1,
+      ]);
+    });
+
     test('needs an idempotency key', () async {
       final orderId = await orderWithConsent('single');
 
@@ -387,7 +445,7 @@ void main() {
         200,
       );
 
-      final (mine, _) = await call(
+      final (mine, minePayment) = await call(
         'GET',
         '/orders/$orderId/payments/$paymentId',
       );
@@ -398,6 +456,7 @@ void main() {
       );
 
       expect(mine, 200);
+      expect(minePayment, {'payment_id': paymentId, 'status': 'Pending'});
       expect(theirs, 404);
       expect(json['code'], 'payment_not_found');
     });
@@ -412,6 +471,37 @@ void main() {
       expect(status, 404);
       expect(json['code'], 'order_not_found');
     });
+  });
+
+  test('a wrong API key is refused with a code the app can map', () async {
+    final guarded = apiKeyAuth('app-key')(handler);
+
+    final response = await guarded(
+      Request('GET', Uri.parse('http://server/orders/x/consent')),
+    );
+
+    expect(response.statusCode, 403);
+    expect(
+      (jsonDecode(await response.readAsString()) as Map)['code'],
+      'invalid_api_key',
+    );
+  });
+
+  test('refuses to start with a zero or malformed price', () {
+    for (final (price, ok) in [
+      ('0.01', true),
+      ('0', false),
+      ('1.005', false),
+    ]) {
+      final config = ServerConfig(
+        blinkPayApiUrl: 'blinkpay.test',
+        clientId: 'id',
+        clientSecret: 'secret',
+        appApiKey: 'key',
+        unitPrice: price,
+      );
+      expect(config.validate, ok ? returnsNormally : throwsStateError);
+    }
   });
 
   group('Money', () {
