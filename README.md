@@ -80,6 +80,8 @@ Use the appropriate `BACKEND_URL` for your device:
 
 To find your LAN IP: `ipconfig getifaddr en0` (macOS) or `hostname -I` (Linux).
 
+Plain HTTP works in debug builds only. Profile and release builds need an `https://` `BACKEND_URL`, and show a configuration error without one.
+
 </details>
 
 ## Payment Flow

@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+
 /// Environment configuration loaded via `--dart-define` at build time.
 ///
 /// No secrets are stored in this file or in the app binary. BlinkPay API
@@ -17,6 +19,8 @@ class Environment {
   ///   - Android emulator:  http://10.0.2.2:4567
   ///   - iOS simulator:     http://localhost:4567
   ///   - Physical device:   http://`<your-lan-ip>`:4567
+  ///
+  /// Profile and release builds need an `https://` URL.
   static const String backendUrl = String.fromEnvironment(
     'BACKEND_URL',
     defaultValue: 'http://10.0.2.2:4567',
@@ -45,8 +49,17 @@ class Environment {
     defaultValue: '1.00',
   );
 
-  /// Validates that required configuration is present.
+  /// Validates that required configuration is present and usable.
   static bool isValid() {
-    return backendUrl.isNotEmpty && appApiKey.isNotEmpty;
+    return isBackendUrlAllowed(backendUrl) && appApiKey.isNotEmpty;
+  }
+
+  /// Whether the app may send its API key and payment requests to [url].
+  ///
+  /// Plain HTTP is for a local backend, so only debug builds allow it.
+  static bool isBackendUrlAllowed(String url, {bool allowHttp = kDebugMode}) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.host.isEmpty) return false;
+    return uri.isScheme('https') || (allowHttp && uri.isScheme('http'));
   }
 }

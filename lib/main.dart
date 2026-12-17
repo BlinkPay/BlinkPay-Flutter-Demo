@@ -25,6 +25,7 @@ Future<void> main() async {
     runApp(const ErrorApp(
       message: 'Configuration Error',
       details: 'Please provide BACKEND_URL and APP_API_KEY via --dart-define.\n\n'
+          'Profile and release builds need an https:// BACKEND_URL.\n\n'
           'Example:\n'
           'flutter run --dart-define=BACKEND_URL=http://10.0.2.2:4567 '
           '--dart-define=APP_API_KEY=your_key\n\n'
