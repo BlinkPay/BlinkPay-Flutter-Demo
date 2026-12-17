@@ -20,7 +20,7 @@ Middleware apiKeyAuth(String expectedApiKey) {
       final authHeader = request.headers['authorization'];
       if (authHeader == null || authHeader != 'Bearer $expectedApiKey') {
         return Response.forbidden(
-          '{"error": "invalid_api_key", '
+          '{"code": "invalid_api_key", '
           '"message": "A valid API key is required. '
           'Pass it via the Authorization: Bearer <key> header."}',
           headers: {'content-type': 'application/json'},
