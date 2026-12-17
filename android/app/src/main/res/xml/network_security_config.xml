@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Blocks cleartext traffic and trusts only the certificate authorities that
+         ship with Android, not ones added by the device's user.
+         This covers Android's own networking, such as WebViews and native plugins.
+         Dart's HTTP client does not read this file, so the app must also be built
+         with an https:// BACKEND_URL for production. -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
